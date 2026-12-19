@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Public hygiene check (pre-install, fail-closed)
+        run: node checks/jx-hygiene.mjs --mode public
+      - name: Plugin manifests, skills, playbooks & links check
+        run: node checks/jx-plugin-check.mjs
+      - name: Scaffolding debt tag check
+        run: node checks/jx-scaffolding-debt.mjs
+      - name: Unit & mutation test suite
+        run: node --test tests/*.test.mjs

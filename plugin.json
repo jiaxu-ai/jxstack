@@ -1,0 +1,24 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "jxstack",
+  "version": "0.1.0",
+  "description": "Industrial verification-first AI engineering stack: 6-layer inverse trust pyramid, 12 manufacturing playbooks, 24 principles, formal/runtime verification workflows, and zero-dependency hygiene & ratchet checks.",
+  "author": {
+    "name": "Jiaxu AI",
+    "url": "https://github.com/jiaxu-ai"
+  },
+  "homepage": "https://github.com/jiaxu-ai/jxstack",
+  "repository": "https://github.com/jiaxu-ai/jxstack",
+  "license": "MIT",
+  "keywords": [
+    "jxstack",
+    "industrial-software",
+    "manufacturing",
+    "verification",
+    "formal-verification",
+    "erp",
+    "mom",
+    "mes",
+    "cad-cam"
+  ]
+}

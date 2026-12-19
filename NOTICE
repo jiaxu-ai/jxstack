@@ -1,0 +1,13 @@
+jxstack
+Copyright (c) 2026 Jiaxu AI
+
+Acknowledgments:
+The verification-first workflow, Inverse Trust Pyramid, progressive principle
+loading, and self-hardening feedback loop in jxstack are inspired by Lauren Tan
+(@poteto)'s open-source pstack methodology and plugin (MIT License,
+https://github.com/cursor/plugins/tree/main/pstack).
+
+All skills, playbooks, industrial principles, verification receipt schemas, and
+static check tools in this repository are authored specifically for precision
+manufacturing, ERP/MOM/MES, CAD/CAM, and safety-critical industrial software
+engineering.

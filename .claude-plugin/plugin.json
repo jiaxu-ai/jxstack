@@ -1,0 +1,15 @@
+{
+  "name": "jxstack",
+  "displayName": "jxstack",
+  "version": "0.1.0",
+  "description": "Industrial verification-first AI engineering stack for precision manufacturing ERP/MOM, CAD/CAM, and safety-critical systems.",
+  "author": {
+    "name": "Jiaxu AI",
+    "url": "https://github.com/jiaxu-ai"
+  },
+  "homepage": "https://github.com/jiaxu-ai/jxstack",
+  "repository": "https://github.com/jiaxu-ai/jxstack",
+  "license": "MIT",
+  "skills": "./skills/",
+  "agents": "./agents/"
+}

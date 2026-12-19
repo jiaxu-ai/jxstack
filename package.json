@@ -1,0 +1,18 @@
+{
+  "name": "@jiaxu/jxstack",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Industrial verification-first AI engineering stack for precision manufacturing ERP/MOM, CAD/CAM, and safety-critical software.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "check:hygiene": "node checks/jx-hygiene.mjs --mode public",
+    "check:plugins": "node checks/jx-plugin-check.mjs",
+    "check:debt": "node checks/jx-scaffolding-debt.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "npm run check:hygiene && npm run check:plugins && npm run check:debt && npm test"
+  }
+}
