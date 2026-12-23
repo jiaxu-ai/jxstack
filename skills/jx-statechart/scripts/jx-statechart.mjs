@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -210,10 +211,12 @@ export function parseTlcDot(dotText) {
 
 export function parseTlcOutput(tlcText) {
   const violations = [];
+  const checkerErrors = [];
   const lines = tlcText.split(/\r?\n/);
 
   let distinctStates = null;
   const distinctRe = /(\d+)\s+distinct states found/i;
+  const completedClean = /Model checking completed\.\s*No error has been found\./i.test(tlcText);
 
   let currentRule = null;
   let currentTrace = [];
@@ -249,34 +252,48 @@ export function parseTlcOutput(tlcText) {
   };
 
   for (const line of lines) {
+    const trimmed = line.trim();
     const dm = distinctRe.exec(line);
     if (dm) distinctStates = Number(dm[1]);
 
-    const inv = /^Error:\s*Invariant\s+([A-Za-z0-9_]+)\s+is violated/i.exec(line.trim());
+    const inv = /^Error:\s*Invariant\s+([A-Za-z0-9_]+)\s+is violated/i.exec(trimmed);
     if (inv) {
       flushViolation();
       currentRule = { name: inv[1], kind: 'invariant' };
       continue;
     }
-    if (/^Error:\s*Deadlock reached/i.test(line.trim())) {
+    if (/^Error:\s*Deadlock reached/i.test(trimmed)) {
       flushViolation();
       currentRule = { name: 'NoDeadlock', kind: 'deadlock' };
       continue;
     }
-    if (/^Error:\s*Temporal properties were violated/i.test(line.trim())) {
+    if (/^Error:\s*Temporal properties were violated/i.test(trimmed)) {
       flushViolation();
       currentRule = { name: 'TemporalProperty', kind: 'property' };
       continue;
     }
-    const prop = /^Error:\s*Property\s+([A-Za-z0-9_]+)\s+is violated/i.exec(line.trim());
+    const prop = /^Error:\s*Property\s+([A-Za-z0-9_]+)\s+is violated/i.exec(trimmed);
     if (prop) {
       flushViolation();
       currentRule = { name: prop[1], kind: 'property' };
       continue;
     }
 
+    if (
+      /^Error:\s*/i.test(trimmed) ||
+      /Parsing or semantic analysis failed/i.test(trimmed) ||
+      /^Semantic errors?:/i.test(trimmed) ||
+      /TLC threw an unexpected exception/i.test(trimmed) ||
+      /^Fatal error\b/i.test(trimmed) ||
+      /^Exception in thread\b/i.test(trimmed)
+    ) {
+      flushViolation();
+      checkerErrors.push(trimmed);
+      continue;
+    }
+
     if (currentRule) {
-      const stHeader = /^State\s+(\d+):\s*<([^>]+)>/.exec(line.trim());
+      const stHeader = /^State\s+(\d+):\s*<([^>]+)>/.exec(trimmed);
       if (stHeader) {
         flushState();
         const rawAction = stHeader[2].trim();
@@ -286,13 +303,13 @@ export function parseTlcOutput(tlcText) {
         inState = { index: Number(stHeader[1]), action: actionName };
         continue;
       }
-      const back = /^Back to state\s+(\d+)(?::\s*<([^>]+)>)?/i.exec(line.trim());
+      const back = /^Back to state\s+(\d+)(?::\s*<([^>]+)>)?/i.exec(trimmed);
       if (back) {
         flushState();
         loopIndex = Number(back[1]) - 1;
         continue;
       }
-      if (/^Finished\b|^Progress\b|^\d+\s+(?:states generated|distinct states)/i.test(line.trim())) {
+      if (/^Finished\b|^Progress\b|^\d+\s+(?:states generated|distinct states)/i.test(trimmed)) {
         flushViolation();
         continue;
       }
@@ -303,7 +320,7 @@ export function parseTlcOutput(tlcText) {
   }
   flushViolation();
 
-  return { distinctStates, violations };
+  return { distinctStates, violations, checkerErrors, completedClean };
 }
 
 function buildGraphFromTraces(violations) {
@@ -463,11 +480,25 @@ function formatStateLabel(view, vars) {
   throw new SoundnessError(`view.state(vars) must return string, string[], or object; got ${typeof raw}`);
 }
 
-export function compileTla({ dotText = '', tlcText = '', view = null, stateBudget = DEFAULT_TLA_STATE_BUDGET } = {}) {
-  const parsedOut = tlcText ? parseTlcOutput(tlcText) : { distinctStates: null, violations: [] };
+export function compileTla({
+  dotText = '',
+  tlcText = '',
+  tlcExitCode = null,
+  view = null,
+  stateBudget = DEFAULT_TLA_STATE_BUDGET,
+} = {}) {
+  const hasTlcText = Boolean(tlcText && tlcText.trim().length > 0);
+  const parsedOut = hasTlcText
+    ? parseTlcOutput(tlcText)
+    : { distinctStates: null, violations: [], checkerErrors: [], completedClean: false };
   const graph = dotText ? parseTlcDot(dotText) : buildGraphFromTraces(parsedOut.violations);
   if (dotText && parsedOut.violations.length > 0) {
     attachViolationsToGraph(graph, parsedOut.violations);
+  }
+
+  const checkerErrors = [...parsedOut.checkerErrors];
+  if (tlcExitCode !== null && tlcExitCode !== 0 && parsedOut.violations.length === 0) {
+    checkerErrors.push(`TLC process exited with non-zero status ${tlcExitCode}`);
   }
 
   const totalStates = parsedOut.distinctStates ?? graph.states.size;
@@ -621,17 +652,55 @@ export function compileTla({ dotText = '', tlcText = '', view = null, stateBudge
     chartMmd = `${lines.join('\n')}\n`;
   }
 
-  // Build operator-readable report
-  const verdict = brokenRules.length === 0 ? 'PASS' : 'FAIL';
+  // Build operator-readable report (fail-closed: PASS requires positive TLC completion evidence & zero checker errors)
+  let verdict;
+  let formalStatus;
+  let exit;
+  let unverifiedReason = null;
+
+  if (brokenRules.length > 0) {
+    verdict = 'FAIL';
+    formalStatus = 'FAIL';
+    exit = 1;
+  } else if (checkerErrors.length > 0) {
+    verdict = 'ERROR';
+    formalStatus = 'FAIL';
+    exit = 2;
+  } else if (!hasTlcText) {
+    verdict = 'UNVERIFIED';
+    formalStatus = 'UNVERIFIED';
+    exit = 2;
+    unverifiedReason = 'DOT state graph provided without TLC verification output (--tlc-out); cannot certify PASS';
+  } else if (!parsedOut.completedClean) {
+    verdict = 'UNVERIFIED';
+    formalStatus = 'UNVERIFIED';
+    exit = 2;
+    unverifiedReason = 'TLC output lacks completion confirmation ("Model checking completed. No error has been found."); truncated or incomplete run';
+  } else {
+    verdict = 'PASS';
+    formalStatus = 'PASS';
+    exit = 0;
+  }
+
   const reportLines = [
     `# TLA+ Statechart Audit Report${view?.title ? ` — ${view.title}` : ''}`,
     '',
     `- **Verdict**: \`${verdict}\``,
     `- **Distinct states**: ${totalStates}${bugPathOnly ? ` (exceeds chart budget ${stateBudget}; rendered bug paths only)` : ''}`,
     `- **Broken rules**: ${brokenRules.length === 0 ? 'none' : brokenRules.map((r) => `\`${r}\``).join(', ')}`,
+    `- **Checker errors**: ${checkerErrors.length === 0 ? 'none' : checkerErrors.length}`,
     `- **Hidden steps by view**: ${hiddenSteps.size}`,
     '',
   ];
+
+  if (checkerErrors.length > 0) {
+    reportLines.push('## Checker Errors (Run Did Not Complete Cleanly)', '');
+    for (const err of checkerErrors) reportLines.push(`- ${err}`);
+    reportLines.push('');
+  }
+  if (unverifiedReason) {
+    reportLines.push('## Incomplete Verification Evidence', '', unverifiedReason, '');
+  }
 
   if (bugPaths.length > 0) {
     reportLines.push('## Shortest Counterexample Paths', '');
@@ -648,7 +717,7 @@ export function compileTla({ dotText = '', tlcText = '', view = null, stateBudge
       });
       reportLines.push('', '> Mandatory replay: reproduce this exact step sequence against real Go/PG/TS code before filing a product bug.', '');
     }
-  } else if (brokenRules.length === 0) {
+  } else if (verdict === 'PASS') {
     reportLines.push('All checked invariants held across the explored state space.', '');
   }
 
@@ -666,6 +735,8 @@ export function compileTla({ dotText = '', tlcText = '', view = null, stateBudge
     chart_edges: chartEdges.size,
     bug_path_only: bugPathOnly,
     broken_rules: brokenRules,
+    checker_errors: checkerErrors,
+    unverified_reason: unverifiedReason,
     hidden_steps: [...hiddenSteps].sort(),
     bug_paths: bugPaths.map((bp) => ({
       rule: bp.rule,
@@ -675,16 +746,17 @@ export function compileTla({ dotText = '', tlcText = '', view = null, stateBudge
     })),
     proof_receipt_gate: {
       formal_check: {
-        status: verdict,
+        status: formalStatus,
         engine: 'tla-tlc',
         distinct_states: totalStates,
         broken_rules: brokenRules,
+        checker_errors: checkerErrors,
       },
     },
   };
 
   return {
-    exit: verdict === 'PASS' ? 0 : 1,
+    exit,
     verdict,
     chartMmd,
     reportMd: `${reportLines.join('\n')}\n`,
@@ -872,10 +944,49 @@ export function extractLeanFactsFromSource(leanText, targetName, fileName = 'Pro
     schema: 'jx.statechart_lean_facts.v1',
     file: fileName,
     target: target.name,
+    elaborated: false,
     nodes: subNodes,
     axioms: [...collectedAxioms].sort(),
     errors: [],
   };
+}
+
+export function elaborateLeanFile(leanPath, targetName) {
+  const scratch = mkdtempSync(join(tmpdir(), 'jx-lean-elab-'));
+  try {
+    const srcText = readFileSync(leanPath, 'utf8');
+    const probePath = join(scratch, basename(leanPath));
+    writeFileSync(probePath, `${srcText}\n\n#print axioms ${targetName}\n`);
+    const res = spawnSync('lean', [probePath], { encoding: 'utf8' });
+    if (res.error) {
+      return { available: false, reason: `lean binary unavailable (${res.error.message})` };
+    }
+    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    const errors = [];
+    if (res.status !== 0) {
+      for (const line of combined.split(/\r?\n/)) {
+        if (/\berror:/i.test(line) || line.trim().length > 0) errors.push(line.trim());
+      }
+      return { available: true, ok: false, axioms: [], errors: errors.slice(0, 20) };
+    }
+    const kernelAxioms = [];
+    const dependsMatch = /depends on axioms:\s*\[([^\]]*)\]/.exec(combined);
+    if (dependsMatch) {
+      for (const a of dependsMatch[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+        kernelAxioms.push(a);
+      }
+    } else if (!/does not depend on any axioms/.test(combined)) {
+      return {
+        available: true,
+        ok: false,
+        axioms: [],
+        errors: [`Lean elaboration succeeded but #print axioms ${targetName} output was missing`],
+      };
+    }
+    return { available: true, ok: true, axioms: kernelAxioms, errors: [] };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudget = DEFAULT_LEMMA_NODE_BUDGET } = {}) {
@@ -885,14 +996,43 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
     throw new SoundnessError(`facts.nodes missing target "${target}"`);
   }
 
-  // Compute transitive trust hazard for every node
+  // Verify reachability completeness: every dependency reachable from target must exist in facts.nodes
+  const reachableNames = new Set();
+  const missingDeps = new Set();
+  const walkStack = [target];
+  while (walkStack.length > 0) {
+    const cur = walkStack.pop();
+    if (reachableNames.has(cur)) continue;
+    reachableNames.add(cur);
+    for (const dep of nodes[cur]?.deps ?? []) {
+      if (!nodes[dep]) missingDeps.add(`${cur} -> ${dep}`);
+      else if (!reachableNames.has(dep)) walkStack.push(dep);
+    }
+  }
+  if (missingDeps.size > 0) {
+    throw new SoundnessError(
+      `incomplete Lean facts: missing reachable dependencies (${[...missingDeps].sort().join(', ')})`,
+    );
+  }
+
+  // Compute transitive trust hazard and aggregate axioms across all reachable nodes
   const directHazard = new Map();
-  for (const [name, n] of Object.entries(nodes)) {
+  const aggregatedAxioms = new Set(facts.axioms ?? []);
+  for (const name of reachableNames) {
+    const n = nodes[name];
+    const nodeAxioms = n.axioms ?? [];
+    for (const a of nodeAxioms) aggregatedAxioms.add(a);
     const hazards = [];
-    if (n.hasSorry) hazards.push('sorry');
-    if (n.hasNative) hazards.push('native_decide');
-    if (n.isCustomAxiom) hazards.push('custom_axiom');
-    if ((n.axioms ?? []).some((a) => !ALLOWED_LEAN_AXIOMS.has(a) && a !== 'sorryAx' && a !== 'Lean.ofReduceBool')) {
+    if (n.hasSorry || nodeAxioms.includes('sorryAx')) hazards.push('sorry');
+    if (n.hasNative || nodeAxioms.includes('Lean.ofReduceBool') || nodeAxioms.includes('Lean.ofReduceNative')) {
+      hazards.push('native_decide');
+    }
+    if (
+      n.isCustomAxiom ||
+      nodeAxioms.some(
+        (a) => !ALLOWED_LEAN_AXIOMS.has(a) && a !== 'sorryAx' && a !== 'Lean.ofReduceBool' && a !== 'Lean.ofReduceNative',
+      )
+    ) {
       hazards.push('custom_axiom');
     }
     directHazard.set(name, [...new Set(hazards)]);
@@ -916,7 +1056,7 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
     return null;
   };
 
-  for (const name of Object.keys(nodes)) {
+  for (const name of reachableNames) {
     const p = shortestHazardPath(name);
     if (p) restsOnHazard.set(name, p);
   }
@@ -924,7 +1064,8 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
   // Apply view with strict soundness enforcement
   const hidden = new Set();
   const labels = new Map();
-  for (const [name, n] of Object.entries(nodes)) {
+  for (const name of reachableNames) {
+    const n = nodes[name];
     const info = {
       name,
       doc: n.doc ?? '',
@@ -951,7 +1092,7 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
   }
 
   // Bridge transitive edges across hidden clean supporting lemmas
-  const visibleNames = Object.keys(nodes).filter((n) => !hidden.has(n)).slice(0, nodeBudget);
+  const visibleNames = [...reachableNames].filter((n) => !hidden.has(n)).slice(0, nodeBudget);
   const visibleSet = new Set(visibleNames);
   const visibleEdges = [];
   const edgeSeen = new Set();
@@ -1013,7 +1154,7 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
     lemmaLines.push('  classDef rests fill:#fff3e6,stroke:#e8730c,stroke-width:2px,color:#b85a06');
     lemmaLines.push(`  class ${depHazardIds.join(',')} rests`);
   }
-  if (provenIds.length) {
+  if (provenIds.length && facts.elaborated === true) {
     lemmaLines.push('  classDef proven fill:#eefaf0,stroke:#22863a,stroke-width:1.5px,color:#176f2c');
     lemmaLines.push(`  class ${provenIds.join(',')} proven`);
   }
@@ -1033,7 +1174,9 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
           ? 'Unproven gap (sorry)'
           : st.status === 'native'
             ? 'Unchecked native_decide'
-            : 'Proven step';
+            : facts.elaborated === true
+              ? 'Proven step'
+              : 'Unelaborated step';
       const box = tactics ? `${statusLabel}: ${st.tactic}` : `${statusLabel} (#${idx + 1})`;
       pl.push(`  ${pid}["${escapeMermaid(box)}"]`);
       pl.push(`  ${prevNode} ${st.status === 'proven' ? '-->' : '==>'} ${pid}`);
@@ -1042,22 +1185,49 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
     proofMmd = `${pl.join('\n')}\n`;
   }
 
-  const disallowedAxioms = (facts.axioms ?? []).filter((a) => !ALLOWED_LEAN_AXIOMS.has(a));
+  const allAxioms = [...aggregatedAxioms].sort();
+  const disallowedAxioms = allAxioms.filter((a) => !ALLOWED_LEAN_AXIOMS.has(a));
   const targetHazardPath = restsOnHazard.get(target) ?? null;
   const errors = facts.errors ?? [];
-  const clean = !targetHazardPath && disallowedAxioms.length === 0 && errors.length === 0;
-  const verdict = clean ? 'PASS' : 'FAIL';
+  const hasFinding = Boolean(targetHazardPath) || disallowedAxioms.length > 0 || errors.length > 0;
+  const elaborated = facts.elaborated === true;
+
+  let verdict;
+  let formalStatus;
+  let exit;
+  let unverifiedReason = null;
+
+  if (hasFinding) {
+    verdict = 'FAIL';
+    formalStatus = 'FAIL';
+    exit = 1;
+  } else if (!elaborated) {
+    verdict = 'UNVERIFIED';
+    formalStatus = 'UNVERIFIED';
+    exit = 2;
+    unverifiedReason =
+      facts.unverified_reason ??
+      'Static source scan only (Lean kernel elaboration & #print axioms did not run); cannot certify PASS';
+  } else {
+    verdict = 'PASS';
+    formalStatus = 'PASS';
+    exit = 0;
+  }
 
   const reportLines = [
     `# Lean 4 Proof Audit Report — \`${target}\``,
     '',
     `- **Verdict**: \`${verdict}\``,
-    `- **Axioms**: ${(facts.axioms ?? []).length === 0 ? 'none' : facts.axioms.map((a) => `\`${a}\``).join(', ')}`,
+    `- **Kernel elaborated**: \`${elaborated}\``,
+    `- **Axioms**: ${allAxioms.length === 0 ? 'none' : allAxioms.map((a) => `\`${a}\``).join(', ')}`,
     `- **Disallowed axioms / hazards**: ${disallowedAxioms.length === 0 ? 'none' : disallowedAxioms.map((a) => `\`${a}\``).join(', ')}`,
     `- **Clean supporting lemmas hidden by view**: ${hidden.size}`,
     '',
   ];
 
+  if (unverifiedReason) {
+    reportLines.push('## Incomplete Verification Evidence', '', unverifiedReason, '');
+  }
   if (targetHazardPath) {
     reportLines.push('## Shortest Unproven / Disallowed Path', '');
     reportLines.push(targetHazardPath.map((n) => `\`${n}\``).join(' -> '), '');
@@ -1070,23 +1240,27 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
 
   const outFacts = {
     ...facts,
+    elaborated,
+    axioms: allAxioms,
     verdict,
     disallowed_axioms: disallowedAxioms,
+    unverified_reason: unverifiedReason,
     shortest_unproven_path: targetHazardPath,
     hidden_by_view: hidden.size,
     proof_receipt_gate: {
       formal_check: {
-        status: verdict,
+        status: formalStatus,
         engine: 'lean4',
         target,
-        axioms: facts.axioms ?? [],
+        elaborated,
+        axioms: allAxioms,
         disallowed_axioms: disallowedAxioms,
       },
     },
   };
 
   return {
-    exit: clean ? 0 : 1,
+    exit,
     verdict,
     lemmasMmd,
     proofMmd,
@@ -1135,7 +1309,7 @@ function runLiveTlc(specPath, cfgPath, scratchDir) {
   }
   const tlcText = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
   const dotText = existsSync(dotPath) ? readFileSync(dotPath, 'utf8') : '';
-  return { dotText, tlcText };
+  return { dotText, tlcText, exitCode: res.status };
 }
 
 function parseArgs(argv) {
@@ -1148,6 +1322,7 @@ function parseArgs(argv) {
     tlcOut: null,
     facts: null,
     tactics: false,
+    staticOnly: false,
     budget: DEFAULT_TLA_STATE_BUDGET,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -1159,14 +1334,15 @@ function parseArgs(argv) {
     else if (a === '--tlc-out') opts.tlcOut = resolve(argv[++i]);
     else if (a === '--facts') opts.facts = resolve(argv[++i]);
     else if (a === '--tactics') opts.tactics = true;
+    else if (a === '--static-only') opts.staticOnly = true;
     else if (a === '--budget') opts.budget = Number(argv[++i]);
     else if (a === '--help' || a === '-h') {
       console.log(
         [
           'Usage:',
           '  TLA+ live:    jx-statechart.mjs SPEC.tla [--config FILE] [--view FILE] --out DIR',
-          '  TLA+ offline: jx-statechart.mjs --dot states.dot [--tlc-out tlc.out] [--view FILE] --out DIR',
-          '  Lean 4:       jx-statechart.mjs FILE.lean THEOREM [--view FILE] [--tactics] --out DIR',
+          '  TLA+ offline: jx-statechart.mjs --dot states.dot --tlc-out tlc.out [--view FILE] --out DIR',
+          '  Lean 4:       jx-statechart.mjs FILE.lean THEOREM [--view FILE] [--tactics] [--static-only] --out DIR',
           '  Lean offline: jx-statechart.mjs --facts facts.json [--view FILE] [--tactics] --out DIR',
         ].join('\n'),
       );
@@ -1197,6 +1373,23 @@ if (import.meta.main) {
         if (!theorem) throw new SoundnessError('Lean mode requires FILE.lean THEOREM');
         const leanPath = resolve(first);
         facts = extractLeanFactsFromSource(readFileSync(leanPath, 'utf8'), theorem, basename(leanPath));
+        if (!opts.staticOnly) {
+          const elab = elaborateLeanFile(leanPath, facts.target);
+          if (elab.available) {
+            facts.elaborated = true;
+            if (elab.ok) {
+              facts.axioms = [...new Set([...facts.axioms, ...elab.axioms])].sort();
+            } else {
+              facts.errors = elab.errors;
+            }
+          } else {
+            facts.elaborated = false;
+            facts.unverified_reason = `${elab.reason}; generated static preview charts only (cannot certify PASS)`;
+          }
+        } else {
+          facts.elaborated = false;
+          facts.unverified_reason = '--static-only requested; Lean kernel elaboration did not run (cannot certify PASS)';
+        }
       }
       const res = compileLeanFacts(facts, { view, tactics: opts.tactics });
       const outDir = opts.out ?? resolve(`${facts.target.split('.').pop()}-proof`);
@@ -1215,12 +1408,14 @@ if (import.meta.main) {
       ensureEmptyOutDir(opts.out);
       let dotText = opts.dot ? readFileSync(opts.dot, 'utf8') : '';
       let tlcText = opts.tlcOut ? readFileSync(opts.tlcOut, 'utf8') : '';
+      let tlcExitCode = null;
       if (ext === '.tla' && !dotText && !tlcText) {
         const live = runLiveTlc(resolve(first), opts.config, opts.out);
         dotText = live.dotText;
         tlcText = live.tlcText;
+        tlcExitCode = live.exitCode;
       }
-      const res = compileTla({ dotText, tlcText, view, stateBudget: opts.budget });
+      const res = compileTla({ dotText, tlcText, tlcExitCode, view, stateBudget: opts.budget });
       if (res.chartMmd) writeFileSync(join(opts.out, 'chart.mmd'), res.chartMmd);
       writeFileSync(join(opts.out, 'report.md'), res.reportMd);
       writeFileSync(join(opts.out, 'facts.json'), `${JSON.stringify(res.facts, null, 2)}\n`);

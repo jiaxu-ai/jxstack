@@ -152,14 +152,54 @@ function readSourceMeta(sourceRoot) {
   return { version, commit };
 }
 
+function hasValidInstallMarker(dir) {
+  const markerPath = join(dir, INSTALL_MARKER);
+  try {
+    const st = lstatSync(markerPath);
+    if (!st.isFile()) return false;
+    const data = JSON.parse(readFileSync(markerPath, 'utf8'));
+    return data?.schema === 'jx.local_install.v1';
+  } catch {
+    return false;
+  }
+}
+
 export function syncManagedStore(sourceRoot, storeDir, { dryRun = false } = {}) {
   const canonicalSource = resolve(sourceRoot);
   const targetStore = resolve(storeDir);
   if (canonicalSource === targetStore) {
-    return { action: 'unchanged', storeDir: targetStore };
+    return { ok: true, action: 'unchanged', storeDir: targetStore };
   }
+
+  let existed = false;
+  try {
+    const st = lstatSync(targetStore);
+    existed = true;
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        action: 'conflict',
+        linkPath: targetStore,
+        storeDir: targetStore,
+        reason: 'existing --store path is not a directory',
+      };
+    }
+    const entries = readdirSync(targetStore);
+    if (entries.length > 0 && !hasValidInstallMarker(targetStore)) {
+      return {
+        ok: false,
+        action: 'conflict',
+        linkPath: targetStore,
+        storeDir: targetStore,
+        reason: 'refusing to overwrite unmanaged non-empty directory (missing valid .jxstack-install.json)',
+      };
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+
   if (dryRun) {
-    return { action: existsSync(targetStore) ? 'updated' : 'created', storeDir: targetStore };
+    return { ok: true, action: existed ? 'updated' : 'created', storeDir: targetStore };
   }
 
   mkdirSync(dirname(targetStore), { recursive: true });
@@ -189,11 +229,10 @@ export function syncManagedStore(sourceRoot, storeDir, { dryRun = false } = {}) 
       )}\n`,
     );
 
-    const existed = existsSync(targetStore);
     if (existed) renameSync(targetStore, backup);
     renameSync(staging, targetStore);
     if (existed) rmSync(backup, { recursive: true, force: true });
-    return { action: existed ? 'updated' : 'created', storeDir: targetStore };
+    return { ok: true, action: existed ? 'updated' : 'created', storeDir: targetStore };
   } catch (err) {
     rmSync(staging, { recursive: true, force: true });
     if (existsSync(backup) && !existsSync(targetStore)) {
@@ -312,6 +351,17 @@ export function installLocal(options = {}) {
   let storeResult = null;
   if (installMode === 'copy') {
     storeResult = syncManagedStore(sourceRoot, storeDir, { dryRun: options.dryRun });
+    if (!storeResult.ok) {
+      return {
+        ok: false,
+        installMode,
+        targetRoot: storeDir,
+        resolvedTargets: resolveTargets(options.targets ?? 'auto', homeDir),
+        storeResult,
+        results: [],
+        conflicts: [storeResult],
+      };
+    }
   }
 
   const { targetRoot, resolvedTargets, ops } = planOperations({
@@ -329,6 +379,29 @@ export function installLocal(options = {}) {
   return { ok: conflicts.length === 0, installMode, targetRoot, resolvedTargets, storeResult, results, conflicts };
 }
 
+function findRemainingHarnessReferences(homeDir, storeDir, workflowSkills, removedPaths) {
+  const remaining = new Set();
+  for (const [name, spec] of Object.entries(HARNESS_SPECS)) {
+    for (const skill of workflowSkills) {
+      const linkPath = join(homeDir, spec.skillsDir, skill);
+      if (removedPaths.has(linkPath)) continue;
+      const info = isManagedSymlink(linkPath, join(storeDir, 'skills', skill));
+      if (info.exists && info.managed) {
+        remaining.add(name);
+        break;
+      }
+    }
+    if (spec.pluginDir && !remaining.has(name)) {
+      const linkPath = join(homeDir, spec.pluginDir);
+      if (!removedPaths.has(linkPath)) {
+        const info = isManagedSymlink(linkPath, storeDir);
+        if (info.exists && info.managed) remaining.add(name);
+      }
+    }
+  }
+  return [...remaining].sort();
+}
+
 export function uninstallLocal(options = {}) {
   const sourceRoot = resolve(options.sourceRoot ?? DEFAULT_SOURCE);
   const homeDir = options.homeDir ?? homedir();
@@ -337,7 +410,7 @@ export function uninstallLocal(options = {}) {
   const skillRoot = existsSync(join(storeDir, 'skills')) ? storeDir : sourceRoot;
   const workflowSkills = discoverWorkflowSkills(skillRoot);
 
-  const ops = [{ harness: 'root', kind: 'root', linkPath: join(homeDir, '.jxstack'), targetPath: storeDir }];
+  const ops = [];
   for (const name of targets) {
     const spec = HARNESS_SPECS[name];
     for (const skill of workflowSkills) {
@@ -363,12 +436,19 @@ export function uninstallLocal(options = {}) {
     ...removeSymlink(op.linkPath, op.targetPath, { dryRun: options.dryRun }),
   }));
 
+  const removedPaths = new Set(results.filter((r) => r.action === 'removed').map((r) => r.linkPath));
+  const remainingHarnesses = findRemainingHarnessReferences(homeDir, storeDir, workflowSkills, removedPaths);
+
   let storeRemoved = false;
-  if (existsSync(join(storeDir, INSTALL_MARKER))) {
-    if (!options.dryRun) rmSync(storeDir, { recursive: true, force: true });
-    storeRemoved = true;
+  if (remainingHarnesses.length === 0) {
+    const rootOp = { harness: 'root', kind: 'root', linkPath: join(homeDir, '.jxstack'), targetPath: storeDir };
+    results.unshift({ ...rootOp, ...removeSymlink(rootOp.linkPath, rootOp.targetPath, { dryRun: options.dryRun }) });
+    if (hasValidInstallMarker(storeDir)) {
+      if (!options.dryRun) rmSync(storeDir, { recursive: true, force: true });
+      storeRemoved = true;
+    }
   }
-  return { ok: true, storeRemoved, results };
+  return { ok: true, storeRemoved, remainingHarnesses, results };
 }
 
 export function inspectStatus(options = {}) {
@@ -488,8 +568,12 @@ if (import.meta.main) {
   if (opts.action === 'uninstall') {
     const res = uninstallLocal({ ...opts, targets: opts.targets === 'auto' ? 'all' : opts.targets });
     const removed = res.results.filter((r) => r.action === 'removed').length;
+    const keptNote =
+      res.remainingHarnesses.length > 0
+        ? ` (preserved managed store & ~/.jxstack; still referenced by: ${res.remainingHarnesses.join(', ')})`
+        : '';
     console.log(
-      `[OK] jxstack uninstall${opts.dryRun ? ' (dry-run)' : ''}: removed ${removed} symlink(s)${res.storeRemoved ? ' + managed store' : ''}`,
+      `[OK] jxstack uninstall${opts.dryRun ? ' (dry-run)' : ''}: removed ${removed} symlink(s)${res.storeRemoved ? ' + managed store' : ''}${keptNote}`,
     );
     process.exit(0);
   }

@@ -31,21 +31,30 @@ func TestSerial(t *testing.T) {
   assert.deepEqual(scanGoTestFile('internal/stock/service_test.go', cleanGo), []);
 });
 
-test('mutation proof: catches single-line and multi-line raw TRUNCATE, missing t.Parallel, and premature 00002 migration', () => {
+test('mutation proof: catches single-line, multi-line, fmt.Sprintf, and lowercase/mixed-case raw TRUNCATE, missing t.Parallel, and premature 00002 migration', () => {
   const badGo = `package foo
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
+const q = "truncate table stuff"
+const qMixed = "Truncate Table stock.stock_move"
 func TestBad(t *testing.T) {
 	pool.Exec(ctx, "TRUNCATE TABLE stock_move")
 	pool.Exec(ctx, \`
 		TRUNCATE TABLE stock_balance CASCADE
 	\`)
+	pool.Exec(ctx, fmt.Sprintf("TRUNCATE TABLE %s", name))
+	pool.Exec(ctx, q)
 }
 `;
   const findings = scanGoTestFile('internal/stock/service_test.go', badGo);
   const truncs = findings.filter((f) => f.rule === 'raw-truncate');
-  assert.equal(truncs.length, 2);
-  assert.equal(truncs[0].line, 4);
-  assert.equal(truncs[1].line, 6);
+  assert.equal(truncs.length, 5);
+  assert.deepEqual(
+    truncs.map((f) => f.line),
+    [6, 7, 9, 11, 13],
+  );
   assert.ok(findings.some((f) => f.rule === 'missing-t-parallel' && f.symbol === 'TestBad'));
 
   const dir = mkdtempSync(join(tmpdir(), 'jx-mig-'));

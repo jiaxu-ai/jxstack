@@ -4,13 +4,15 @@ import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 
 import { relative, resolve } from 'node:path';
 
 const LOG_OR_ERR_CALLEE_RE =
-  /(?:^|\.)(?:Fatalf?|Errorf?|Logf?|Skipf?|Panicf?|Sprintf|Printf|New)$/;
+  /(?:^|\.)(?:Fatalf?|Errorf?|Logf?|Skipf?|Panicf?|Printf?|Print|Println|New)$/;
 const SQL_EXEC_CALLEE_RE =
   /(?:^|\.)(?:Exec|ExecContext|Query|QueryContext|QueryRow|QueryRowContext|MustExec|Queue)$/;
+const EXPLICIT_TRUNCATE_SQL_RE =
+  /(?:^|[;\r\n\s])truncate\s+(?:table\s+|only\s+)(?:%[a-z]|"?[a-zA-Z_][a-zA-Z0-9_]*?"?(?:\."?[a-zA-Z_][a-zA-Z0-9_]*?"?)?)/i;
 const UPPER_TRUNCATE_RE =
-  /(?:^|[;\r\n\s])TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?:"?[a-zA-Z_][a-zA-Z0-9_]*?"?(?:\."?[a-zA-Z_][a-zA-Z0-9_]*?"?)?)/;
+  /(?:^|[;\r\n\s])TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?:%[a-z]|"?[a-zA-Z_][a-zA-Z0-9_]*?"?(?:\."?[a-zA-Z_][a-zA-Z0-9_]*?"?)?)/;
 const ANY_CASE_TRUNCATE_SQL_RE =
-  /(?:^|[;\r\n\s])truncate\s+(?:table\s+|only\s+|[a-zA-Z_"][a-zA-Z0-9_"]*\.[a-zA-Z_"]|[a-zA-Z_"][a-zA-Z0-9_"]*\s*(?:,|;|restart|continue|cascade|restrict|$))/i;
+  /(?:^|[;\r\n\s])truncate\s+(?:table\s+|only\s+|%[a-z]|[a-zA-Z_"][a-zA-Z0-9_"]*\.[a-zA-Z_"]|[a-zA-Z_"][a-zA-Z0-9_"]*\s*(?:,|;|restart|continue|cascade|restrict|$))/i;
 
 function tokenizeGo(text) {
   const tokens = [];
@@ -159,11 +161,14 @@ export function scanGoTestFile(relPath, text) {
       const inTestdbTruncate = callStack.some((callee) => callee === 'testdb.Truncate' || callee.endsWith('.testdb.Truncate'));
       if (inTestdbTruncate) continue;
 
-      const immediateCallee = callStack[callStack.length - 1] ?? '';
-      if (LOG_OR_ERR_CALLEE_RE.test(immediateCallee)) continue;
-
       const inSqlExec = callStack.some((callee) => SQL_EXEC_CALLEE_RE.test(callee));
-      const match = UPPER_TRUNCATE_RE.exec(tok.value) || (inSqlExec ? ANY_CASE_TRUNCATE_SQL_RE.exec(tok.value) : null);
+      const immediateCallee = callStack[callStack.length - 1] ?? '';
+      if (!inSqlExec && LOG_OR_ERR_CALLEE_RE.test(immediateCallee)) continue;
+
+      const match =
+        EXPLICIT_TRUNCATE_SQL_RE.exec(tok.value) ||
+        UPPER_TRUNCATE_RE.exec(tok.value) ||
+        (inSqlExec ? ANY_CASE_TRUNCATE_SQL_RE.exec(tok.value) : null);
       if (match) {
         const hitLine = tok.line + truncateLineOffset(tok.value, match.index);
         findings.push({

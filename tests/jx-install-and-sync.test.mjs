@@ -61,6 +61,69 @@ test('jx-install copy mode installs into managed store, auto-detects harnesses, 
   }
 });
 
+test('P0 regression: copy mode refuses to overwrite an unmanaged non-empty --store directory and preserves user files', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'jx-install-p0-home-'));
+  const userDir = mkdtempSync(join(tmpdir(), 'jx-install-p0-store-'));
+  try {
+    const keepFile = join(userDir, 'important.txt');
+    writeFileSync(keepFile, 'do not delete\n');
+
+    const res = installLocal({
+      sourceRoot: REPO_ROOT,
+      homeDir: fakeHome,
+      storeDir: userDir,
+      installMode: 'copy',
+      targets: ['agents'],
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.conflicts.length, 1);
+    assert.match(res.conflicts[0].reason, /unmanaged non-empty directory/);
+    assert.equal(existsSync(keepFile), true);
+    assert.equal(readFileSync(keepFile, 'utf8'), 'do not delete\n');
+    assert.equal(existsSync(join(fakeHome, '.jxstack')), false);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(userDir, { recursive: true, force: true });
+  }
+});
+
+test('P1 regression: per-target uninstall preserves shared store and ~/.jxstack while another harness still references it', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'jx-install-p1-home-'));
+  try {
+    const installed = installLocal({
+      sourceRoot: REPO_ROOT,
+      homeDir: fakeHome,
+      installMode: 'copy',
+      targets: ['codex', 'claude'],
+      profile: 'slim',
+    });
+    assert.equal(installed.ok, true);
+
+    // Uninstall codex only -> claude must remain intact & readable
+    const partial = uninstallLocal({ homeDir: fakeHome, targets: ['codex'] });
+    assert.equal(partial.ok, true);
+    assert.equal(partial.storeRemoved, false);
+    assert.deepEqual(partial.remainingHarnesses, ['claude']);
+    assert.equal(existsSync(join(fakeHome, '.codex', 'skills', 'jx-mode')), false);
+    assert.equal(existsSync(join(fakeHome, '.jxstack', 'plugin.json')), true);
+    assert.equal(existsSync(join(fakeHome, '.local', 'share', 'jxstack', 'plugin.json')), true);
+    const claudeSkill = join(fakeHome, '.claude', 'skills', 'jx-mode', 'SKILL.md');
+    assert.equal(existsSync(claudeSkill), true);
+    assert.match(readFileSync(claudeSkill, 'utf8'), /name:\s*jx-mode/);
+    assert.equal(inspectStatus({ homeDir: fakeHome, targets: ['claude'], profile: 'slim' }).ok, true);
+
+    // Uninstalling the final remaining harness removes shared store and ~/.jxstack
+    const finalUn = uninstallLocal({ homeDir: fakeHome, targets: ['claude'] });
+    assert.equal(finalUn.ok, true);
+    assert.equal(finalUn.storeRemoved, true);
+    assert.deepEqual(finalUn.remainingHarnesses, []);
+    assert.equal(existsSync(join(fakeHome, '.jxstack')), false);
+    assert.equal(existsSync(join(fakeHome, '.local', 'share', 'jxstack')), false);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
 test('jx-install link mode links directly to source checkout idempotently', () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'jx-install-link-'));
   try {

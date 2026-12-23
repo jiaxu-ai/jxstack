@@ -38,12 +38,18 @@ Always point `--out` at a new/empty directory under `$TMPDIR` so generated chart
 
 ## Lean 4 Mode
 
-1. Audits theorem dependency graphs (`lemmas.mmd`, `Arrows mean uses`) and tactic proof trees (`proof.mmd`, optional `--tactics`).
-2. **Strict trust boundary**:
-   - **Exit `0` (`PASS`)**: Closed proof using at most `propext`, `Classical.choice`, and `Quot.sound` with zero `sorry`, `admit`, `native_decide`, `Lean.ofReduceBool`, or custom axioms.
-   - **Exit `1` (`FAIL`)**: Any `sorry`, `admit`, `native_decide` / `Lean.ofReduceBool`, custom axiom, failing step, or unproven dependency (highlighted with thick `==>` paths).
-   - **Exit `2` (`SoundnessError`)**: Invalid args, missing/ambiguous theorem, or a `--view` module attempting to hide the target theorem, a `sorry`/axiom/native node, or any lemma resting on an unproven gap.
+1. Elaborates `FILE.lean` in an isolated scratch copy with `#print axioms <THEOREM>` (keeping `.lake/` out of the repo) and audits theorem dependency graphs (`lemmas.mmd`, `Arrows mean uses`) and tactic proof trees (`proof.mmd`, optional `--tactics`).
+2. **Strict fail-closed trust boundary**:
+   - **Exit `0` (`PASS`)**: **Only** when Lean kernel elaboration succeeded (`elaborated: true`), every reachable dependency is present, zero diagnostics occurred, and kernel-reported axioms are a subset of `propext`, `Classical.choice`, and `Quot.sound`.
+   - **Exit `1` (`FAIL`)**: Any Lean compilation error, `sorry`, `admit`, `sorryAx`, `native_decide` / `Lean.ofReduceBool`, custom axiom (including node-level axioms), or unproven dependency (highlighted with thick `==>` paths).
+   - **Exit `2` (`UNVERIFIED` / `SoundnessError`)**: Missing reachable dependency in `--facts`, static-source-only preview without Lean kernel elaboration (charts still render, `formal_check.status: "UNVERIFIED"`), or a `--view` module attempting to hide the target theorem, a `sorry`/axiom/native node, or any lemma resting on an unproven gap.
 3. Clean supporting lemmas hidden by `--view` have transitive edges bridged automatically so axioms are never dropped.
+
+## TLA+ Fail-Closed Verdict Rules
+
+- **Exit `0` (`PASS`)**: Requires TLC verification output confirming `Model checking completed. No error has been found.`, zero checker/parse/semantic errors, zero broken invariants, and live exit code `0`.
+- **Exit `1` (`FAIL`)**: Model invariant, deadlock, or temporal property violated (with shortest counterexample path).
+- **Exit `2` (`ERROR` / `UNVERIFIED` / `SoundnessError`)**: TLC parse/semantic/runtime error, non-zero TLC crash without counterexample, truncated log missing completion confirmation, `--dot`-only without `--tlc-out` (charts still render with `formal_check.status: "UNVERIFIED"`), or `--view` hiding a bug-path step.
 
 ## Receipt Integration
 
