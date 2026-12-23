@@ -15,8 +15,9 @@ test('mutation proof: catches secrets, local paths, private IPs, binary, and rea
   assert.ok(scanFileContent('a.ts', `const t = "${ghp}";`, { mode: 'private' }).some((f) => f.rule === 'github-token'));
 
   const localPath = ['/', 'Users', '/alice/work/file.go'].join('');
-  assert.ok(scanFileContent('doc.md', `see ${localPath}`, { mode: 'public' }).some((f) => f.rule === 'local-filesystem-path'));
-  assert.ok(scanFileContent('doc.md', `see ${localPath}`, { mode: 'private' }).some((f) => f.rule === 'local-filesystem-path'));
+  const pathFindings = scanFileContent('doc.md', `line1\nsee ${localPath}`, { mode: 'public' });
+  assert.ok(pathFindings.some((f) => f.rule === 'local-filesystem-path' && f.line === 2));
+  assert.ok(scanFileContent('doc.md', `see ${localPath}`, { mode: 'private' }).some((f) => f.rule === 'local-filesystem-path' && f.line === 1));
 
   const privIp = ['192', '168', '10', '55'].join('.');
   assert.ok(scanFileContent('cfg.yaml', `host: ${privIp}`, { mode: 'public' }).some((f) => f.rule === 'private-ipv4'));

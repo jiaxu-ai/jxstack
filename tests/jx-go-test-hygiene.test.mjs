@@ -5,12 +5,20 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { applyGoRatchet, scanGoTestFile, scanSingleBaseline } from '../checks/jx-go-test-hygiene.mjs';
 
-test('accepts parallel test with testdb.Truncate and explicit t.Setenv / jx:no-parallel opt-outs', () => {
+test('accepts parallel test with multi-line testdb.Truncate, error logs, strings with braces, and explicit opt-outs', () => {
   const cleanGo = `package foo
 import "testing"
 func TestGood(t *testing.T) {
 	t.Parallel()
-	testdb.Truncate(ctx, pool, "TRUNCATE stock_move")
+	_ = "{" // unmatched brace inside string must not break function boundary
+	if err := testdb.Truncate(ctx, pool, \`
+		UPDATE master.location SET frozen_by_take_id = NULL;
+		TRUNCATE TABLE
+			stock.stock_move, stock.stock_balance
+		RESTART IDENTITY CASCADE
+	\`); err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
 }
 func TestEnv(t *testing.T) {
 	t.Setenv("FOO", "1")
@@ -23,15 +31,21 @@ func TestSerial(t *testing.T) {
   assert.deepEqual(scanGoTestFile('internal/stock/service_test.go', cleanGo), []);
 });
 
-test('mutation proof: catches raw TRUNCATE, missing t.Parallel, and premature 00002 migration', () => {
+test('mutation proof: catches single-line and multi-line raw TRUNCATE, missing t.Parallel, and premature 00002 migration', () => {
   const badGo = `package foo
 import "testing"
 func TestBad(t *testing.T) {
 	pool.Exec(ctx, "TRUNCATE TABLE stock_move")
+	pool.Exec(ctx, \`
+		TRUNCATE TABLE stock_balance CASCADE
+	\`)
 }
 `;
   const findings = scanGoTestFile('internal/stock/service_test.go', badGo);
-  assert.ok(findings.some((f) => f.rule === 'raw-truncate'));
+  const truncs = findings.filter((f) => f.rule === 'raw-truncate');
+  assert.equal(truncs.length, 2);
+  assert.equal(truncs[0].line, 4);
+  assert.equal(truncs[1].line, 6);
   assert.ok(findings.some((f) => f.rule === 'missing-t-parallel' && f.symbol === 'TestBad'));
 
   const dir = mkdtempSync(join(tmpdir(), 'jx-mig-'));

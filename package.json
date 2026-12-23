@@ -8,10 +8,21 @@
   "engines": {
     "node": ">=22.0.0"
   },
+  "bin": {
+    "jxstack-install": "./scripts/jx-install.mjs",
+    "jxstack-config": "./scripts/jx-config.mjs",
+    "jxstack-sync-checks": "./scripts/jx-sync-checks.mjs",
+    "jx-statechart": "./skills/jx-statechart/scripts/jx-statechart.mjs"
+  },
   "scripts": {
     "check:hygiene": "node checks/jx-hygiene.mjs --mode public",
     "check:plugins": "node checks/jx-plugin-check.mjs",
     "check:debt": "node checks/jx-scaffolding-debt.mjs",
+    "install:local": "node scripts/jx-install.mjs",
+    "install:link": "node scripts/jx-install.mjs --mode link",
+    "install:status": "node scripts/jx-install.mjs --status",
+    "config:init": "node scripts/jx-config.mjs --init --sync-rules",
+    "sync:checks": "node scripts/jx-sync-checks.mjs",
     "test": "node --test tests/*.test.mjs",
     "check": "npm run check:hygiene && npm run check:plugins && npm run check:debt && npm test"
   }

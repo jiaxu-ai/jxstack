@@ -3,20 +3,172 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 
+const LOG_OR_ERR_CALLEE_RE =
+  /(?:^|\.)(?:Fatalf?|Errorf?|Logf?|Skipf?|Panicf?|Sprintf|Printf|New)$/;
+const SQL_EXEC_CALLEE_RE =
+  /(?:^|\.)(?:Exec|ExecContext|Query|QueryContext|QueryRow|QueryRowContext|MustExec|Queue)$/;
+const UPPER_TRUNCATE_RE =
+  /(?:^|[;\r\n\s])TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?:"?[a-zA-Z_][a-zA-Z0-9_]*?"?(?:\."?[a-zA-Z_][a-zA-Z0-9_]*?"?)?)/;
+const ANY_CASE_TRUNCATE_SQL_RE =
+  /(?:^|[;\r\n\s])truncate\s+(?:table\s+|only\s+|[a-zA-Z_"][a-zA-Z0-9_"]*\.[a-zA-Z_"]|[a-zA-Z_"][a-zA-Z0-9_"]*\s*(?:,|;|restart|continue|cascade|restrict|$))/i;
+
+function tokenizeGo(text) {
+  const tokens = [];
+  let i = 0;
+  let line = 1;
+  const n = text.length;
+
+  while (i < n) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (ch === '\n') {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && text[i] !== '\n') i += 1;
+      continue;
+    }
+    // Block comment
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) {
+        if (text[i] === '\n') line += 1;
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    // Raw backtick string
+    if (ch === '`') {
+      const startLine = line;
+      i += 1;
+      const start = i;
+      while (i < n && text[i] !== '`') {
+        if (text[i] === '\n') line += 1;
+        i += 1;
+      }
+      tokens.push({ type: 'string', value: text.slice(start, i), line: startLine, endLine: line });
+      i += 1;
+      continue;
+    }
+    // Interpreted double-quoted string
+    if (ch === '"') {
+      const startLine = line;
+      i += 1;
+      const start = i;
+      while (i < n && text[i] !== '"') {
+        if (text[i] === '\\' && i + 1 < n) {
+          if (text[i + 1] === '\n') line += 1;
+          i += 2;
+          continue;
+        }
+        if (text[i] === '\n') line += 1;
+        i += 1;
+      }
+      tokens.push({ type: 'string', value: text.slice(start, i), line: startLine, endLine: line });
+      i += 1;
+      continue;
+    }
+    // Rune literal
+    if (ch === "'") {
+      i += 1;
+      while (i < n && text[i] !== "'") {
+        if (text[i] === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '\n') line += 1;
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+    // Identifier
+    if (/[a-zA-Z_]/.test(ch)) {
+      const start = i;
+      while (i < n && /[a-zA-Z0-9_]/.test(text[i])) i += 1;
+      tokens.push({ type: 'ident', value: text.slice(start, i), line });
+      continue;
+    }
+    // Single-char punctuation we care about
+    tokens.push({ type: 'punct', value: ch, line });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function resolveCalleeName(tokens, openParenIdx) {
+  const parts = [];
+  let k = openParenIdx - 1;
+  while (k >= 0) {
+    if (tokens[k].type === 'ident') {
+      parts.unshift(tokens[k].value);
+      k -= 1;
+      if (k >= 0 && tokens[k].type === 'punct' && tokens[k].value === '.') {
+        k -= 1;
+        continue;
+      }
+      break;
+    }
+    break;
+  }
+  return parts.join('.');
+}
+
+function truncateLineOffset(strValue, matchIndex) {
+  let offset = 0;
+  for (let i = 0; i < matchIndex && i < strValue.length; i += 1) {
+    if (strValue[i] === '\n') offset += 1;
+  }
+  return offset;
+}
+
 export function scanGoTestFile(relPath, text) {
   const findings = [];
   const lines = text.split(/\r?\n/);
+  const tokens = tokenizeGo(text);
 
   // 1. Raw TRUNCATE in *_test.go outside internal/testdb helper package
+  // Track enclosing call stack by paren depth so multi-line testdb.Truncate(...) is recognized accurately.
   const isTestdbHelper = /(?:^|\/)internal\/testdb\//.test(relPath);
   if (!isTestdbHelper) {
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      if (/^\s*\/\//.test(line)) continue;
-      if (/\bTRUNCATE\s+(?:TABLE\s+)?[a-zA-Z_"]/i.test(line) && !/testdb\.Truncate\s*\(/.test(line)) {
+    const callStack = [];
+    for (let idx = 0; idx < tokens.length; idx += 1) {
+      const tok = tokens[idx];
+      if (tok.type === 'punct' && tok.value === '(') {
+        callStack.push(resolveCalleeName(tokens, idx));
+        continue;
+      }
+      if (tok.type === 'punct' && tok.value === ')') {
+        callStack.pop();
+        continue;
+      }
+      if (tok.type !== 'string') continue;
+
+      const inTestdbTruncate = callStack.some((callee) => callee === 'testdb.Truncate' || callee.endsWith('.testdb.Truncate'));
+      if (inTestdbTruncate) continue;
+
+      const immediateCallee = callStack[callStack.length - 1] ?? '';
+      if (LOG_OR_ERR_CALLEE_RE.test(immediateCallee)) continue;
+
+      const inSqlExec = callStack.some((callee) => SQL_EXEC_CALLEE_RE.test(callee));
+      const match = UPPER_TRUNCATE_RE.exec(tok.value) || (inSqlExec ? ANY_CASE_TRUNCATE_SQL_RE.exec(tok.value) : null);
+      if (match) {
+        const hitLine = tok.line + truncateLineOffset(tok.value, match.index);
         findings.push({
           path: relPath,
-          line: i + 1,
+          line: hitLine,
           rule: 'raw-truncate',
           detail: 'raw TRUNCATE in Go test locks DB globally; use testdb.Truncate(ctx, pool, ...)',
         });
@@ -24,40 +176,78 @@ export function scanGoTestFile(relPath, text) {
     }
   }
 
-  // 2. Top-level func TestXxx(t *testing.T) missing t.Parallel() (unless t.Setenv or //jx:no-parallel)
-  const testFnRe = /^func\s+(Test[A-Za-z0-9_]+)\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+\*testing\.T\s*\)\s*\{/;
-  for (let i = 0; i < lines.length; i += 1) {
-    const m = lines[i].match(testFnRe);
-    if (!m) continue;
-    const [, fnName, tVar] = m;
-
-    // Look for explicit opt-out comment right above function
-    const prevComment = lines.slice(Math.max(0, i - 3), i).join('\n');
-    if (/\/\/\s*jx:no-parallel\b/.test(prevComment)) continue;
-
-    // Collect function body by brace depth
-    let depth = 0;
-    let end = i;
-    for (let j = i; j < lines.length; j += 1) {
-      for (const ch of lines[j]) {
-        if (ch === '{') depth += 1;
-        else if (ch === '}') depth -= 1;
-      }
-      end = j;
-      if (depth === 0) break;
+  // 2. Top-level func TestXxx(t *testing.T) missing t.Parallel() (unless t.Setenv, t.Chdir, or //jx:no-parallel)
+  let topBraceDepth = 0;
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const tok = tokens[idx];
+    if (tok.type === 'punct' && tok.value === '{') {
+      topBraceDepth += 1;
+      continue;
     }
-    const body = lines.slice(i, end + 1).join('\n');
-    const usesSetenv = new RegExp(`\\b${tVar}\\.Setenv\\s*\\(`).test(body);
-    const usesChdir = new RegExp(`\\b${tVar}\\.Chdir\\s*\\(`).test(body);
-    const hasParallel = new RegExp(`\\b${tVar}\\.Parallel\\s*\\(`).test(body);
-    if (!usesSetenv && !usesChdir && !hasParallel) {
-      findings.push({
-        path: relPath,
-        line: i + 1,
-        rule: 'missing-t-parallel',
-        symbol: fnName,
-        detail: `${fnName} lacks ${tVar}.Parallel() (add ${tVar}.Parallel() or //jx:no-parallel <reason>)`,
-      });
+    if (tok.type === 'punct' && tok.value === '}') {
+      topBraceDepth = Math.max(0, topBraceDepth - 1);
+      continue;
+    }
+
+    // Match top-level: func TestXxx ( tVar * testing . T ) {
+    if (
+      topBraceDepth === 0 &&
+      tok.type === 'ident' &&
+      tok.value === 'func' &&
+      tokens[idx + 1]?.type === 'ident' &&
+      /^Test[A-Za-z0-9_]+$/.test(tokens[idx + 1].value) &&
+      tokens[idx + 2]?.value === '(' &&
+      tokens[idx + 3]?.type === 'ident' &&
+      tokens[idx + 4]?.value === '*' &&
+      tokens[idx + 5]?.value === 'testing' &&
+      tokens[idx + 6]?.value === '.' &&
+      tokens[idx + 7]?.value === 'T' &&
+      tokens[idx + 8]?.value === ')' &&
+      tokens[idx + 9]?.value === '{'
+    ) {
+      const fnName = tokens[idx + 1].value;
+      const tVar = tokens[idx + 3].value;
+      const fnLine = tok.line;
+
+      // Collect body tokens using true brace depth (strings/comments already excluded)
+      let depth = 0;
+      let j = idx + 9;
+      let hasParallel = false;
+      let usesSetenvOrChdir = false;
+      for (; j < tokens.length; j += 1) {
+        const t = tokens[j];
+        if (t.type === 'punct' && t.value === '{') depth += 1;
+        else if (t.type === 'punct' && t.value === '}') depth -= 1;
+
+        if (
+          t.type === 'ident' &&
+          t.value === tVar &&
+          tokens[j + 1]?.value === '.' &&
+          tokens[j + 2]?.type === 'ident' &&
+          tokens[j + 3]?.value === '('
+        ) {
+          const method = tokens[j + 2].value;
+          if (method === 'Parallel') hasParallel = true;
+          if (method === 'Setenv' || method === 'Chdir') usesSetenvOrChdir = true;
+        }
+        if (depth === 0) break;
+      }
+
+      // Advance outer cursor past this function body
+      idx = j;
+
+      const prevComment = lines.slice(Math.max(0, fnLine - 4), fnLine - 1).join('\n');
+      if (/\/\/\s*jx:no-parallel\b/.test(prevComment)) continue;
+
+      if (!usesSetenvOrChdir && !hasParallel) {
+        findings.push({
+          path: relPath,
+          line: fnLine,
+          rule: 'missing-t-parallel',
+          symbol: fnName,
+          detail: `${fnName} lacks ${tVar}.Parallel() (add ${tVar}.Parallel() or //jx:no-parallel <reason>)`,
+        });
+      }
     }
   }
 

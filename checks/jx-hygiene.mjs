@@ -38,6 +38,17 @@ function isSafeEnvExample(path) {
   return name === '.env.example' || name === '.env.sample' || name === '.env.template';
 }
 
+function firstMatchLine(text, re) {
+  const flags = re.flags.replace(/g/g, '');
+  const m = new RegExp(re.source, flags).exec(text);
+  if (!m) return null;
+  let line = 1;
+  for (let i = 0; i < m.index; i += 1) {
+    if (text[i] === '\n') line += 1;
+  }
+  return line;
+}
+
 export function scanFileContent(path, text, options = {}) {
   const mode = options.mode ?? 'public';
   const extraDenied = options.extraDenied ?? [];
@@ -69,26 +80,34 @@ export function scanFileContent(path, text, options = {}) {
 
   if (!isBinary) {
     for (const { name, re } of SECRET_PATTERNS) {
-      if (re.test(text)) {
-        findings.push({ rule: name, detail: `matched secret pattern ${name}` });
+      const line = firstMatchLine(text, re);
+      if (line !== null) {
+        findings.push({ rule: name, line, detail: `matched secret pattern ${name}` });
       }
     }
 
     const pathRe = mode === 'public' ? LOCAL_PATH_PUBLIC : LOCAL_PATH_PRIVATE;
-    if (pathRe.test(text)) {
-      findings.push({ rule: 'local-filesystem-path', detail: 'hardcoded local developer path' });
+    const pathLine = firstMatchLine(text, pathRe);
+    if (pathLine !== null) {
+      findings.push({ rule: 'local-filesystem-path', line: pathLine, detail: 'hardcoded local developer path' });
     }
 
     if (mode === 'public') {
-      for (const [ip] of text.matchAll(PRIVATE_V4)) {
+      for (const m of text.matchAll(PRIVATE_V4)) {
+        const ip = m[0];
         if (isIPv4(ip)) {
-          findings.push({ rule: 'private-ipv4', detail: `private IPv4 ${ip}` });
+          let line = 1;
+          for (let i = 0; i < m.index; i += 1) if (text[i] === '\n') line += 1;
+          findings.push({ rule: 'private-ipv4', line, detail: `private IPv4 ${ip}` });
           break;
         }
       }
-      for (const [ip] of text.matchAll(PRIVATE_V6)) {
+      for (const m of text.matchAll(PRIVATE_V6)) {
+        const ip = m[0];
         if (isIPv6(ip)) {
-          findings.push({ rule: 'private-ipv6', detail: `private IPv6 ${ip}` });
+          let line = 1;
+          for (let i = 0; i < m.index; i += 1) if (text[i] === '\n') line += 1;
+          findings.push({ rule: 'private-ipv6', line, detail: `private IPv6 ${ip}` });
           break;
         }
       }
@@ -96,8 +115,9 @@ export function scanFileContent(path, text, options = {}) {
 
     for (const item of extraDenied) {
       const re = item.regex instanceof RegExp ? item.regex : new RegExp(item.pattern, item.flags ?? 'i');
-      if (re.test(text)) {
-        findings.push({ rule: item.name ?? 'custom-denied', detail: `matched custom deny rule ${item.name ?? item.pattern}` });
+      const line = firstMatchLine(text, re);
+      if (line !== null) {
+        findings.push({ rule: item.name ?? 'custom-denied', line, detail: `matched custom deny rule ${item.name ?? item.pattern}` });
       }
     }
   }
@@ -235,7 +255,8 @@ if (import.meta.main) {
     console.log(`[OK] jx-hygiene (${opts.mode}): 0 violations`);
   } else {
     for (const f of findings) {
-      console.error(`[FAIL] ${f.path}: [${f.rule}] ${f.detail}`);
+      const loc = f.line ? `${f.path}:${f.line}` : f.path;
+      console.error(`[FAIL] ${loc}: [${f.rule}] ${f.detail}`);
     }
   }
   process.exit(findings.length === 0 ? 0 : 1);
