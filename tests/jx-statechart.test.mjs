@@ -316,8 +316,8 @@ Finished in 00s
   }
 });
 
-test('P0 regression: Lean axiom parser binds strictly to exact target name, isolates probe markers, and rejects missing/ambiguous output', () => {
-  // Multi-output without probe markers: must pick `ok`, not earlier `other`
+test('P0 regression: Lean axiom parser enforces unique ordered markers, binds exact full names, and supports apostrophes', () => {
+  // Multi-output without marker requirement: must pick `ok`, not earlier `other`
   const multi = parseLeanAxiomProbeOutput(
     `other depends on axioms: [propext]\nok depends on axioms: [Imported.secret]\n`,
     'ok',
@@ -334,20 +334,100 @@ test('P0 regression: Lean axiom parser binds strictly to exact target name, isol
       '__END__',
     ].join('\n'),
     'ok',
-    { probeBegin: '__BEGIN__', probeEnd: '__END__' },
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
   );
   assert.equal(isolated.ok, true);
   assert.equal(isolated.isolated, true);
   assert.deepEqual(isolated.axioms, ['Imported.secret']);
 
+  // P0: missing start marker (e.g. early #exit), truncated end, duplicate markers, out-of-order markers MUST fail closed
+  const missingBegin = parseLeanAxiomProbeOutput(
+    `'pending' does not depend on any axioms\n`,
+    'pending',
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
+  );
+  assert.equal(missingBegin.ok, false);
+  assert.match(missingBegin.errors[0], /start marker missing/i);
+
+  const missingEnd = parseLeanAxiomProbeOutput(
+    `__BEGIN__\n'pending' does not depend on any axioms\n`,
+    'pending',
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
+  );
+  assert.equal(missingEnd.ok, false);
+  assert.match(missingEnd.errors[0], /truncated before end marker/i);
+
+  const dupBegin = parseLeanAxiomProbeOutput(
+    `__BEGIN__\n__BEGIN__\n'ok' does not depend on any axioms\n__END__\n`,
+    'ok',
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
+  );
+  assert.equal(dupBegin.ok, false);
+  assert.match(dupBegin.errors[0], /2 times/);
+
+  const dupEnd = parseLeanAxiomProbeOutput(
+    `__BEGIN__\n'ok' does not depend on any axioms\n__END__\n__END__\n`,
+    'ok',
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
+  );
+  assert.equal(dupEnd.ok, false);
+  assert.match(dupEnd.errors[0], /2 times/);
+
+  const reversed = parseLeanAxiomProbeOutput(
+    `__END__\n'ok' does not depend on any axioms\n__BEGIN__\n`,
+    'ok',
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
+  );
+  assert.equal(reversed.ok, false);
+  assert.match(reversed.errors[0], /out of order/i);
+
+  // P1: Lean theorem names containing apostrophes (both with and without axioms)
+  const primeNoAx = parseLeanAxiomProbeOutput(
+    `__BEGIN__\n'ok'' does not depend on any axioms\n__END__\n`,
+    "ok'",
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
+  );
+  assert.equal(primeNoAx.ok, true);
+  assert.deepEqual(primeNoAx.axioms, []);
+
+  const primeWithAx = parseLeanAxiomProbeOutput(
+    `__BEGIN__\n'NS.ok'' depends on axioms: [propext, Classical.choice]\n__END__\n`,
+    "NS.ok'",
+    { probeBegin: '__BEGIN__', probeEnd: '__END__', requireMarkers: true },
+  );
+  assert.equal(primeWithAx.ok, true);
+  assert.deepEqual(primeWithAx.axioms, ['propext', 'Classical.choice']);
+
+  // Similar names must NOT cross-match (`ok` vs `ok'` vs `Other.ok'`)
+  assert.equal(
+    parseLeanAxiomProbeOutput(`__BEGIN__\n'ok' does not depend on any axioms\n__END__\n`, "ok'", {
+      probeBegin: '__BEGIN__',
+      probeEnd: '__END__',
+      requireMarkers: true,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    parseLeanAxiomProbeOutput(`__BEGIN__\n'ok'' does not depend on any axioms\n__END__\n`, 'ok', {
+      probeBegin: '__BEGIN__',
+      probeEnd: '__END__',
+      requireMarkers: true,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    parseLeanAxiomProbeOutput(`__BEGIN__\n'Other.ok'' does not depend on any axioms\n__END__\n`, "ok'", {
+      probeBegin: '__BEGIN__',
+      probeEnd: '__END__',
+      requireMarkers: true,
+    }).ok,
+    false,
+  );
+
   // Missing target output -> fail closed
   const missing = parseLeanAxiomProbeOutput(`'other' depends on axioms: [propext]\n`, 'ok');
   assert.equal(missing.ok, false);
   assert.ok(missing.errors[0].includes('exact target "ok"'));
-
-  // Qualified name mismatch -> fail closed
-  const mismatched = parseLeanAxiomProbeOutput(`'Other.ok' depends on axioms: [propext]\n`, 'ok');
-  assert.equal(mismatched.ok, false);
 
   // Ambiguous duplicate unisolated entries -> fail closed
   const ambiguous = parseLeanAxiomProbeOutput(
@@ -357,22 +437,35 @@ test('P0 regression: Lean axiom parser binds strictly to exact target name, isol
   assert.equal(ambiguous.ok, false);
   assert.ok(ambiguous.errors[0].includes('Ambiguous'));
 
-  // Namespace-qualified declaration resolution
+  // Namespace-qualified & apostrophe declaration resolution + accurate dep boundary (`ok'` vs `ok`)
   const nsFacts = extractLeanFactsFromSource(
-    `namespace ERP\ntheorem ok : True := trivial\nend ERP\n`,
-    'ok',
+    `namespace ERP\nlemma helper' : True := trivial\ntheorem ok : True := trivial\ntheorem ok' : True := by\n  exact helper'\nend ERP\n`,
+    "ok'",
     'Erp.lean',
   );
-  assert.equal(nsFacts.target, 'ERP.ok');
+  assert.equal(nsFacts.target, "ERP.ok'");
+  assert.deepEqual(nsFacts.nodes["ERP.ok'"].deps, ["ERP.helper'"]);
 });
 
-test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-axioms target spoofing never emit PASS', () => {
+test('P0/P1 regression: Lean silent exit, signal kill, early #exit spoofing, multi-axiom spoofing, and apostrophe theorems via CLI', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jx-sc-lean-mock-'));
   try {
     const bogusLean = join(dir, 'Bogus.lean');
     const okLean = join(dir, 'Ok.lean');
+    const primeLean = join(dir, 'Prime.lean');
+    const earlyExitLean = join(dir, 'EarlyExit.lean');
     writeFileSync(bogusLean, 'theorem bogus : False := by exact True.intro\n');
     writeFileSync(okLean, 'theorem ok : True := trivial\n');
+    writeFileSync(primeLean, "theorem ok' : True := by trivial\n");
+    writeFileSync(
+      earlyExitLean,
+      [
+        `#eval IO.println "'pending' does not depend on any axioms"`,
+        '#exit',
+        'theorem pending : False := by exact True.intro',
+        '',
+      ].join('\n'),
+    );
 
     const runWithMockLean = (name, scriptBody, leanFile, theorem) => {
       const binDir = join(dir, `bin-${name}`);
@@ -391,7 +484,26 @@ test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-ax
       return { res, facts, report };
     };
 
-    // 1. Silent non-zero exit (exit 1, no stdout/stderr) -> must FAIL non-zero, never PASS
+    // Helper snippet that extracts the real random begin/end probe markers written into "$1"
+    const extractMarkersSh = `
+BEGIN_MARK=$(sed -n 's/.*_root_\\.IO\\.println "\\(__JX_AXIOM_PROBE_BEGIN_[^"]*\\)".*/\\1/p' "$1")
+END_MARK=$(sed -n 's/.*_root_\\.IO\\.println "\\(__JX_AXIOM_PROBE_END_[^"]*\\)".*/\\1/p' "$1")
+`;
+
+    // 1. P0: #exit before target & appended probe -> mock prints spoofed line and exits 0 without probe markers -> MUST FAIL
+    const earlyExit = runWithMockLean(
+      'early-exit',
+      `printf "'pending' does not depend on any axioms\\n"\nexit 0`,
+      earlyExitLean,
+      'pending',
+    );
+    assert.notEqual(earlyExit.res.status, 0);
+    assert.equal(earlyExit.facts.verdict, 'FAIL');
+    assert.equal(earlyExit.facts.elaborated, false);
+    assert.equal(earlyExit.facts.proof_receipt_gate.formal_check.status, 'FAIL');
+    assert.ok(earlyExit.facts.errors.some((e) => /start marker missing/i.test(e)));
+
+    // 2. Silent non-zero exit (exit 1, no stdout/stderr) -> must FAIL non-zero, never PASS
     const silent = runWithMockLean('silent', 'exit 1', bogusLean, 'bogus');
     assert.notEqual(silent.res.status, 0);
     assert.equal(silent.facts.verdict, 'FAIL');
@@ -400,7 +512,7 @@ test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-ax
     assert.ok(silent.facts.errors.some((e) => /exited with non-zero status 1/i.test(e)));
     assert.match(silent.report, /non-zero status 1/i);
 
-    // 2. Signal termination (SIGKILL) -> must FAIL non-zero and preserve signal reason
+    // 3. Signal termination (SIGKILL) -> must FAIL non-zero and preserve signal reason
     const killed = runWithMockLean('signal', 'kill -9 $$', bogusLean, 'bogus');
     assert.notEqual(killed.res.status, 0);
     assert.equal(killed.facts.verdict, 'FAIL');
@@ -408,10 +520,11 @@ test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-ax
     assert.equal(killed.facts.proof_receipt_gate.formal_check.status, 'FAIL');
     assert.ok(killed.facts.errors.some((e) => /signal SIGKILL/i.test(e)));
 
-    // 3. Multi #print axioms output: `other` clean before `ok` with disallowed Imported.secret -> must FAIL
+    // 4. Multi #print axioms output with real probe markers: `other` clean before probe, `ok` has Imported.secret inside probe -> FAIL
     const multiBad = runWithMockLean(
       'multi-bad',
-      `printf "other depends on axioms: [propext]\\nok depends on axioms: [Imported.secret]\\n"`,
+      `${extractMarkersSh}
+printf "'other' depends on axioms: [propext]\\n%s\\n'ok' depends on axioms: [Imported.secret]\\n%s\\n" "$BEGIN_MARK" "$END_MARK"`,
       okLean,
       'ok',
     );
@@ -420,10 +533,11 @@ test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-ax
     assert.equal(multiBad.facts.proof_receipt_gate.formal_check.status, 'FAIL');
     assert.ok(multiBad.facts.disallowed_axioms.includes('Imported.secret'));
 
-    // 4. Missing target output (only `other` reported) -> must FAIL (not certified)
+    // 5. Missing target inside probe (only `other` reported) -> must FAIL (not certified)
     const missingTarget = runWithMockLean(
       'missing-target',
-      `printf "other depends on axioms: [propext]\\n"`,
+      `${extractMarkersSh}
+printf "%s\\n'other' depends on axioms: [propext]\\n%s\\n" "$BEGIN_MARK" "$END_MARK"`,
       okLean,
       'ok',
     );
@@ -431,10 +545,11 @@ test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-ax
     assert.equal(missingTarget.facts.verdict, 'FAIL');
     assert.equal(missingTarget.facts.elaborated, false);
 
-    // 5. Valid exact target output (exit 0 + clean axioms) -> PASS (exit 0)
+    // 6. Valid exact target output inside real probe markers -> PASS (exit 0)
     const cleanPass = runWithMockLean(
       'clean-pass',
-      `printf "'other' depends on axioms: [Imported.secret]\\n'ok' depends on axioms: [propext]\\n"`,
+      `${extractMarkersSh}
+printf "'other' depends on axioms: [Imported.secret]\\n%s\\n'ok' depends on axioms: [propext]\\n%s\\n" "$BEGIN_MARK" "$END_MARK"`,
       okLean,
       'ok',
     );
@@ -443,6 +558,136 @@ test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-ax
     assert.equal(cleanPass.facts.elaborated, true);
     assert.equal(cleanPass.facts.proof_receipt_gate.formal_check.status, 'PASS');
     assert.deepEqual(cleanPass.facts.axioms, ['propext']);
+
+    // 7. P1: Theorem with apostrophe (`theorem ok' : True := by trivial`) with real Lean 4 output `'ok'' does not depend on any axioms` -> PASS
+    const primePass = runWithMockLean(
+      'prime-pass',
+      `${extractMarkersSh}
+printf "%s\\n'ok'' does not depend on any axioms\\n%s\\n" "$BEGIN_MARK" "$END_MARK"`,
+      primeLean,
+      "ok'",
+    );
+    assert.equal(primePass.res.status, 0, primePass.res.stderr);
+    assert.equal(primePass.facts.verdict, 'PASS');
+    assert.equal(primePass.facts.elaborated, true);
+    assert.equal(primePass.facts.proof_receipt_gate.formal_check.status, 'PASS');
+    assert.deepEqual(primePass.facts.axioms, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1 regression: live TLC passes -dump dot,actionlabels on both tlc & java paths, and offline empty-label DOT backfills trace actions', () => {
+  const counterTlcOut = `TLC2 Version 2.18
+Error: Invariant Lt2 is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+State 2: <Advance line 8, col 1 to line 9, col 12 of module Counter>
+x = 1
+State 3: <Advance line 8, col 1 to line 9, col 12 of module Counter>
+x = 2
+3 distinct states found.
+Finished in 00s
+`;
+
+  // 1. Offline DOT with empty labels AND with omitted label attributes -> MUST backfill ["Advance", "Advance"] in both facts and report
+  const dotEmptyLabels = `digraph DiskGraph {
+1 [label="x = 0",style = filled]
+2 [label="x = 1"]
+3 [label="x = 2"]
+1 -> 2 [label="",color="black"]
+2 -> 3 [label="",color="black"]
+}`;
+  const dotNoLabels = `digraph DiskGraph {
+1 [label="x = 0",style = filled]
+2 [label="x = 1"]
+3 [label="x = 2"]
+1 -> 2 [color="black"];
+2 -> 3;
+}`;
+
+  for (const dotText of [dotEmptyLabels, dotNoLabels]) {
+    const res = compileTla({ dotText, tlcText: counterTlcOut });
+    assert.equal(res.exit, 1);
+    assert.equal(res.verdict, 'FAIL');
+    assert.deepEqual(res.facts.bug_paths[0].steps, ['Advance', 'Advance']);
+    assert.equal((res.reportMd.match(/`Advance`/g) ?? []).length, 2);
+    assert.doesNotMatch(res.reportMd, /``/);
+    assert.match(res.chartMmd, /: Advance/);
+  }
+
+  // 2. Live CLI via both `tlc` binary and `java` + `TLC_JAR` -> MUST pass `-dump dot,actionlabels` and preserve ["Advance", "Advance"]
+  const dir = mkdtempSync(join(tmpdir(), 'jx-sc-tlc-live-'));
+  try {
+    const specFile = join(dir, 'Counter.tla');
+    const fakeJar = join(dir, 'tla2tools.jar');
+    writeFileSync(specFile, '---- MODULE Counter ----\n====\n');
+    writeFileSync(fakeJar, 'placeholder');
+
+    const mockBody = `#!/bin/sh
+DUMP_FMT=""
+DUMP_FILE=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-dump" ]; then
+    DUMP_FMT="$2"
+    DUMP_FILE="$3"
+    shift 3
+    continue
+  fi
+  shift
+done
+if [ "$DUMP_FMT" != "dot,actionlabels" ]; then
+  echo "Error: expected -dump dot,actionlabels but got '$DUMP_FMT'" >&2
+  exit 2
+fi
+cat > "$DUMP_FILE" <<'DOT'
+digraph DiskGraph {
+1 [label="x = 0",style = filled]
+2 [label="x = 1"]
+3 [label="x = 2"]
+1 -> 2 [label="Advance",color="black"]
+2 -> 3 [label="Advance",color="black"]
+}
+DOT
+cat <<'OUT'
+${counterTlcOut.trim()}
+OUT
+exit 12
+`;
+
+    // 2a. `tlc` invocation path
+    const binTlc = join(dir, 'bin-tlc');
+    const outTlc = join(dir, 'out-tlc');
+    mkdirSync(binTlc, { recursive: true });
+    writeFileSync(join(binTlc, 'tlc'), mockBody);
+    chmodSync(join(binTlc, 'tlc'), 0o755);
+    const envTlc = { ...process.env, PATH: `${binTlc}${delimiter}${process.env.PATH ?? ''}` };
+    delete envTlc.TLC_JAR;
+    const rTlc = spawnSync(process.execPath, [CLI, specFile, '--out', outTlc], { encoding: 'utf8', env: envTlc });
+    assert.equal(rTlc.status, 1, rTlc.stderr);
+    const factsTlc = JSON.parse(readFileSync(join(outTlc, 'facts.json'), 'utf8'));
+    const reportTlc = readFileSync(join(outTlc, 'report.md'), 'utf8');
+    assert.deepEqual(factsTlc.bug_paths[0].steps, ['Advance', 'Advance']);
+    assert.equal((reportTlc.match(/`Advance`/g) ?? []).length, 2);
+
+    // 2b. `java -cp $TLC_JAR tlc2.TLC` invocation path
+    const binJava = join(dir, 'bin-java');
+    const outJava = join(dir, 'out-java');
+    mkdirSync(binJava, { recursive: true });
+    writeFileSync(join(binJava, 'java'), mockBody);
+    chmodSync(join(binJava, 'java'), 0o755);
+    const envJava = {
+      ...process.env,
+      TLC_JAR: fakeJar,
+      PATH: `${binJava}${delimiter}${process.env.PATH ?? ''}`,
+    };
+    const rJava = spawnSync(process.execPath, [CLI, specFile, '--out', outJava], { encoding: 'utf8', env: envJava });
+    assert.equal(rJava.status, 1, rJava.stderr);
+    const factsJava = JSON.parse(readFileSync(join(outJava, 'facts.json'), 'utf8'));
+    const reportJava = readFileSync(join(outJava, 'report.md'), 'utf8');
+    assert.deepEqual(factsJava.bug_paths[0].steps, ['Advance', 'Advance']);
+    assert.equal((reportJava.match(/`Advance`/g) ?? []).length, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

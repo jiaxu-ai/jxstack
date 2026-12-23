@@ -175,11 +175,13 @@ export function parseTlcDot(dotText) {
   const stepSeen = new Set();
 
   for (const line of dotText.split(/\r?\n/)) {
-    const edge = /^\s*(-?\d+)\s*->\s*(-?\d+)\s*\[label="((?:[^"\\]|\\.)*)"/.exec(line);
+    const edge = /^\s*(-?\d+)\s*->\s*(-?\d+)\s*(?:\[(.*)\])?\s*;?\s*$/.exec(line);
     if (edge) {
       const from = edge[1];
       const to = edge[2];
-      const action = unescapeDotLabel(edge[3]);
+      const attrs = edge[3] ?? '';
+      const labelMatch = /\blabel\s*=\s*"((?:[^"\\]|\\.)*)"/.exec(attrs);
+      const action = labelMatch ? unescapeDotLabel(labelMatch[1]).trim() : '';
       const key = `${from}->${to}::${action}`;
       if (!stepSeen.has(key)) {
         stepSeen.add(key);
@@ -187,11 +189,13 @@ export function parseTlcDot(dotText) {
       }
       continue;
     }
-    const node = /^\s*(-?\d+)\s*\[label="((?:[^"\\]|\\.)*)"(.*)\]/.exec(line);
+    const node = /^\s*(-?\d+)\s*\[(.*)\]\s*;?\s*$/.exec(line);
     if (node) {
       const id = node[1];
-      const rawLabel = unescapeDotLabel(node[2]);
-      const attrs = node[3] ?? '';
+      const attrs = node[2] ?? '';
+      const labelMatch = /\blabel\s*=\s*"((?:[^"\\]|\\.)*)"/.exec(attrs);
+      if (!labelMatch) continue;
+      const rawLabel = unescapeDotLabel(labelMatch[1]);
       const start = /style\s*=\s*filled/.test(attrs);
       const breaks = [];
       const breakAttr = /breaks\s*=\s*"([^"]+)"/.exec(attrs);
@@ -411,8 +415,30 @@ function attachViolationsToGraph(graph, violations) {
         graph.states.set(id, st);
         byKey.set(k, st);
       }
-      if (prevId !== null && !graph.steps.some((s) => s.from === prevId && s.to === st.id)) {
-        graph.steps.push({ from: prevId, to: st.id, action: entry.action || 'Next' });
+      if (prevId !== null) {
+        const traceAction = (entry.action ?? '').trim();
+        const resolvedAction = traceAction || 'Next';
+        const sameEndpoints = graph.steps.filter((s) => s.from === prevId && s.to === st.id);
+        if (sameEndpoints.length === 0) {
+          graph.steps.push({ from: prevId, to: st.id, action: resolvedAction });
+        } else {
+          const emptyIdx = graph.steps.findIndex((s) => s.from === prevId && s.to === st.id && !s.action);
+          if (emptyIdx !== -1) {
+            const alreadyLabeled = graph.steps.some(
+              (s) => s.from === prevId && s.to === st.id && s.action === resolvedAction,
+            );
+            if (alreadyLabeled) {
+              graph.steps.splice(emptyIdx, 1);
+            } else {
+              graph.steps[emptyIdx].action = resolvedAction;
+            }
+          } else if (
+            traceAction &&
+            !sameEndpoints.some((s) => s.action === traceAction)
+          ) {
+            graph.steps.push({ from: prevId, to: st.id, action: traceAction });
+          }
+        }
       }
       if (i === v.trace.length - 1 && !st.breaks.includes(v.rule)) {
         st.breaks.push(v.rule);
@@ -945,7 +971,7 @@ export function extractLeanFactsFromSource(leanText, targetName, fileName = 'Pro
       if (other === d.name) continue;
       const short = other.split('.').pop();
       const escaped = short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`\\b${escaped}\\b`).test(body)) deps.push(other);
+      if (new RegExp(`(?<![A-Za-z0-9_'])${escaped}(?![A-Za-z0-9_'])`).test(body)) deps.push(other);
     }
 
     const hasSorry = /\b(?:sorry|admit)\b/.test(body);
@@ -1022,46 +1048,108 @@ export function extractLeanFactsFromSource(leanText, targetName, fileName = 'Pro
   };
 }
 
-export function parseLeanAxiomProbeOutput(output, targetName, { probeBegin = null, probeEnd = null } = {}) {
-  let searchRegion = output;
-  let isolated = false;
+function stripLeanLocPrefix(trimmedLine) {
+  return trimmedLine.replace(/^(?:info:\s*)?(?:(?:[A-Za-z]:)?[^:\s][^:]*:\d+:\d+:\s*)?(?:info:\s*)?/, '');
+}
 
-  if (probeBegin && probeEnd) {
-    const beginIdx = output.lastIndexOf(probeBegin);
-    if (beginIdx !== -1) {
-      const afterBegin = beginIdx + probeBegin.length;
-      const endIdx = output.indexOf(probeEnd, afterBegin);
-      if (endIdx === -1) {
-        return {
-          ok: false,
-          isolated: false,
-          axioms: [],
-          errors: [`Lean axiom probe for "${targetName}" was truncated before end marker`],
-        };
-      }
-      searchRegion = output.slice(afterBegin, endIdx);
-      isolated = true;
+function unwrapLeanPrintName(rawSubject) {
+  const s = rawSubject.trim();
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+export function parseLeanAxiomProbeOutput(
+  output,
+  targetName,
+  { probeBegin = null, probeEnd = null, requireMarkers = false } = {},
+) {
+  const allLines = output.split(/\r?\n/);
+  let searchLines = allLines;
+  let isolated = false;
+  const mustIsolate = requireMarkers || Boolean(probeBegin) || Boolean(probeEnd);
+
+  if (mustIsolate) {
+    if (!probeBegin || !probeEnd) {
+      return {
+        ok: false,
+        isolated: false,
+        axioms: [],
+        errors: [`Lean axiom probe for "${targetName}" is missing required begin/end marker configuration`],
+      };
     }
+    const beginLines = [];
+    const endLines = [];
+    allLines.forEach((rawLine, idx) => {
+      const normalized = stripLeanLocPrefix(rawLine.trim());
+      if (normalized === probeBegin) beginLines.push(idx);
+      if (normalized === probeEnd) endLines.push(idx);
+    });
+    if (beginLines.length === 0) {
+      return {
+        ok: false,
+        isolated: false,
+        axioms: [],
+        errors: [`Lean axiom probe start marker missing for "${targetName}" (appended probe did not execute; e.g. early #exit)`],
+      };
+    }
+    if (beginLines.length > 1) {
+      return {
+        ok: false,
+        isolated: false,
+        axioms: [],
+        errors: [`Lean axiom probe start marker appeared ${beginLines.length} times for "${targetName}" (ambiguous output)`],
+      };
+    }
+    if (endLines.length === 0) {
+      return {
+        ok: false,
+        isolated: false,
+        axioms: [],
+        errors: [`Lean axiom probe for "${targetName}" was truncated before end marker`],
+      };
+    }
+    if (endLines.length > 1) {
+      return {
+        ok: false,
+        isolated: false,
+        axioms: [],
+        errors: [`Lean axiom probe end marker appeared ${endLines.length} times for "${targetName}" (ambiguous output)`],
+      };
+    }
+    if (endLines[0] <= beginLines[0]) {
+      return {
+        ok: false,
+        isolated: false,
+        axioms: [],
+        errors: [`Lean axiom probe markers out of order for "${targetName}"`],
+      };
+    }
+    searchLines = allLines.slice(beginLines[0] + 1, endLines[0]);
+    isolated = true;
   }
 
   const entries = [];
-  for (const rawLine of searchRegion.split(/\r?\n/)) {
+  for (const rawLine of searchLines) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
-    const body = trimmed.replace(/^(?:info:\s*)?(?:(?:[A-Za-z]:)?[^:\s][^:]*:\d+:\d+:\s*)?(?:info:\s*)?/, '');
-    const depMatch = /^(?:'([^']+)'|([A-Za-z_][A-Za-z0-9_.']*))\s+depends on axioms:\s*\[([^\]]*)\]\s*$/.exec(body);
+    const body = stripLeanLocPrefix(trimmed);
+    const depMatch = /^(.+?)\s+depends on axioms:\s*\[([^\]]*)\]\s*$/.exec(body);
     if (depMatch) {
-      const name = depMatch[1] ?? depMatch[2];
-      const axioms = depMatch[3]
+      const name = unwrapLeanPrintName(depMatch[1]);
+      if (!name) continue;
+      const axioms = depMatch[2]
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
       entries.push({ name, axioms });
       continue;
     }
-    const noneMatch = /^(?:'([^']+)'|([A-Za-z_][A-Za-z0-9_.']*))\s+does not depend on any axioms\.?\s*$/.exec(body);
+    const noneMatch = /^(.+?)\s+does not depend on any axioms\.?\s*$/.exec(body);
     if (noneMatch) {
-      const name = noneMatch[1] ?? noneMatch[2];
+      const name = unwrapLeanPrintName(noneMatch[1]);
+      if (!name) continue;
       entries.push({ name, axioms: [] });
     }
   }
@@ -1118,9 +1206,21 @@ export function elaborateLeanFile(leanPath, targetName) {
       }
       return { available: true, ok: false, axioms: [], errors: errors.slice(0, 20) };
     }
-    const parsed = parseLeanAxiomProbeOutput(combined, targetName, { probeBegin, probeEnd });
-    if (!parsed.ok) {
-      return { available: true, ok: false, axioms: [], errors: parsed.errors };
+    const parsed = parseLeanAxiomProbeOutput(combined, targetName, {
+      probeBegin,
+      probeEnd,
+      requireMarkers: true,
+    });
+    if (!parsed.ok || !parsed.isolated) {
+      return {
+        available: true,
+        ok: false,
+        axioms: [],
+        errors:
+          parsed.errors.length > 0
+            ? parsed.errors
+            : [`Lean axiom probe for "${targetName}" was not isolated by start/end markers`],
+      };
     }
     return { available: true, ok: true, axioms: parsed.axioms, errors: [] };
   } finally {
@@ -1432,12 +1532,12 @@ function runLiveTlc(specPath, cfgPath, scratchDir) {
   const tlcJar = process.env.TLC_JAR;
   let res;
   if (tlcJar && existsSync(tlcJar)) {
-    const args = ['-cp', tlcJar, 'tlc2.TLC', '-workers', '1', '-dump', 'dot', dotPath];
+    const args = ['-cp', tlcJar, 'tlc2.TLC', '-workers', '1', '-dump', 'dot,actionlabels', dotPath];
     if (cfgPath) args.push('-config', cfgPath);
     args.push(specPath);
     res = spawnSync('java', args, { encoding: 'utf8' });
   } else {
-    const args = ['-workers', '1', '-dump', 'dot', dotPath];
+    const args = ['-workers', '1', '-dump', 'dot,actionlabels', dotPath];
     if (cfgPath) args.push('-config', cfgPath);
     args.push(specPath);
     res = spawnSync('tlc', args, { encoding: 'utf8' });
@@ -1449,7 +1549,7 @@ function runLiveTlc(specPath, cfgPath, scratchDir) {
   }
   const tlcText = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
   const dotText = existsSync(dotPath) ? readFileSync(dotPath, 'utf8') : '';
-  return { dotText, tlcText, exitCode: res.status };
+  return { dotText, tlcText, exitCode: res.signal ? -1 : res.status };
 }
 
 function parseArgs(argv) {
