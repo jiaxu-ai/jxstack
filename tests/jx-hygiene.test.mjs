@@ -27,7 +27,7 @@ test('mutation proof: catches secrets, local paths, private IPs, binary, and rea
   assert.ok(scanFileContent('blob.dat', 'a\0b', { mode: 'public' }).some((f) => f.rule === 'binary-file'));
 });
 
-test('exact ratchet blocks new violations and flags stale entries', () => {
+test('exact ratchet blocks new violations, counts every occurrence per file, and flags stale entries', () => {
   const ratchet = { entries: { 'legacy.md::local-filesystem-path': 1 } };
   assert.equal(applyRatchet([{ path: 'legacy.md', rule: 'local-filesystem-path' }], ratchet).ok, true);
   assert.equal(
@@ -43,4 +43,36 @@ test('exact ratchet blocks new violations and flags stale entries', () => {
   const stale = applyRatchet([], ratchet);
   assert.equal(stale.ok, false);
   assert.equal(stale.stale.length, 1);
+
+  // P1 regression: second violation of the same rule in an already-ratcheted file MUST be counted and rejected
+  const localPath1 = ['/', 'Users', '/alice/one'].join('');
+  const localPath2 = ['/', 'Users', '/bob/two'].join('');
+  const twoPaths = scanFileContent('legacy.md', `a = "${localPath1}"\nb = "${localPath2}"\n`, { mode: 'private' }).map(
+    (f) => ({ path: 'legacy.md', ...f }),
+  );
+  assert.equal(twoPaths.length, 2);
+  assert.deepEqual(
+    twoPaths.map((f) => f.line),
+    [1, 2],
+  );
+  const secondPathDiff = applyRatchet(twoPaths, ratchet);
+  assert.equal(secondPathDiff.ok, false);
+  assert.equal(secondPathDiff.added[0].expected, 1);
+  assert.equal(secondPathDiff.added[0].actual, 2);
+
+  const pemHeader = ['-----BEGIN PRIVATE ', 'KEY-----'].join('');
+  const twoPems = scanFileContent(
+    'packaging.mjs',
+    `if (!pem.includes('${pemHeader}')) throw new Error();\n// leaked:\n${pemHeader}\nMIIE...\n`,
+    { mode: 'private' },
+  ).map((f) => ({ path: 'packaging.mjs', ...f }));
+  assert.equal(twoPems.length, 2);
+  assert.deepEqual(
+    twoPems.map((f) => f.line),
+    [1, 3],
+  );
+  const pemRatchet = { entries: { 'packaging.mjs::private-key-block': 1 } };
+  const secondPemDiff = applyRatchet(twoPems, pemRatchet);
+  assert.equal(secondPemDiff.ok, false);
+  assert.equal(secondPemDiff.added[0].actual, 2);
 });

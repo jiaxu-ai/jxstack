@@ -21,12 +21,12 @@ const SECRET_PATTERNS = [
 ];
 
 const LOCAL_PATH_PUBLIC = new RegExp(
-  '(?:^|[\\s"\'(`=])(?:file://' + '/|(?:\\/' + 'Users|\\/' + 'home|\\/' + 'tmp)\\/|[A-Za-z]:[\\\\/]+' + 'Users[\\\\/])',
-  'im',
+  '(?<=^|[\\s"\'(`=])(?:file://' + '/|(?:\\/' + 'Users|\\/' + 'home|\\/' + 'tmp)\\/|[A-Za-z]:[\\\\/]+' + 'Users[\\\\/])',
+  'gim',
 );
 const LOCAL_PATH_PRIVATE = new RegExp(
-  '(?:^|[\\s"\'(`=])(?:file://' + '/|(?:\\/' + 'Users|\\/' + 'home)\\/[A-Za-z0-9._-]+\\/|[A-Za-z]:[\\\\/]+' + 'Users[\\\\/][A-Za-z0-9._-]+[\\\\/])',
-  'im',
+  '(?<=^|[\\s"\'(`=])(?:file://' + '/|(?:\\/' + 'Users|\\/' + 'home)\\/[A-Za-z0-9._-]+\\/|[A-Za-z]:[\\\\/]+' + 'Users[\\\\/][A-Za-z0-9._-]+[\\\\/])',
+  'gim',
 );
 
 const PRIVATE_V4 =
@@ -38,15 +38,21 @@ function isSafeEnvExample(path) {
   return name === '.env.example' || name === '.env.sample' || name === '.env.template';
 }
 
-function firstMatchLine(text, re) {
-  const flags = re.flags.replace(/g/g, '');
-  const m = new RegExp(re.source, flags).exec(text);
-  if (!m) return null;
+function allMatchLines(text, re) {
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+  const globalRe = new RegExp(re.source, flags);
+  const hits = [];
   let line = 1;
-  for (let i = 0; i < m.index; i += 1) {
-    if (text[i] === '\n') line += 1;
+  let lastIdx = 0;
+  for (const m of text.matchAll(globalRe)) {
+    const idx = m.index ?? 0;
+    for (let i = lastIdx; i < idx; i += 1) {
+      if (text[i] === '\n') line += 1;
+    }
+    lastIdx = idx;
+    hits.push({ line, match: m[0] });
   }
-  return line;
+  return hits;
 }
 
 export function scanFileContent(path, text, options = {}) {
@@ -80,44 +86,37 @@ export function scanFileContent(path, text, options = {}) {
 
   if (!isBinary) {
     for (const { name, re } of SECRET_PATTERNS) {
-      const line = firstMatchLine(text, re);
-      if (line !== null) {
-        findings.push({ rule: name, line, detail: `matched secret pattern ${name}` });
+      for (const hit of allMatchLines(text, re)) {
+        findings.push({ rule: name, line: hit.line, detail: `matched secret pattern ${name}` });
       }
     }
 
     const pathRe = mode === 'public' ? LOCAL_PATH_PUBLIC : LOCAL_PATH_PRIVATE;
-    const pathLine = firstMatchLine(text, pathRe);
-    if (pathLine !== null) {
-      findings.push({ rule: 'local-filesystem-path', line: pathLine, detail: 'hardcoded local developer path' });
+    for (const hit of allMatchLines(text, pathRe)) {
+      findings.push({ rule: 'local-filesystem-path', line: hit.line, detail: 'hardcoded local developer path' });
     }
 
     if (mode === 'public') {
-      for (const m of text.matchAll(PRIVATE_V4)) {
-        const ip = m[0];
-        if (isIPv4(ip)) {
-          let line = 1;
-          for (let i = 0; i < m.index; i += 1) if (text[i] === '\n') line += 1;
-          findings.push({ rule: 'private-ipv4', line, detail: `private IPv4 ${ip}` });
-          break;
+      for (const hit of allMatchLines(text, PRIVATE_V4)) {
+        if (isIPv4(hit.match)) {
+          findings.push({ rule: 'private-ipv4', line: hit.line, detail: `private IPv4 ${hit.match}` });
         }
       }
-      for (const m of text.matchAll(PRIVATE_V6)) {
-        const ip = m[0];
-        if (isIPv6(ip)) {
-          let line = 1;
-          for (let i = 0; i < m.index; i += 1) if (text[i] === '\n') line += 1;
-          findings.push({ rule: 'private-ipv6', line, detail: `private IPv6 ${ip}` });
-          break;
+      for (const hit of allMatchLines(text, PRIVATE_V6)) {
+        if (isIPv6(hit.match)) {
+          findings.push({ rule: 'private-ipv6', line: hit.line, detail: `private IPv6 ${hit.match}` });
         }
       }
     }
 
     for (const item of extraDenied) {
       const re = item.regex instanceof RegExp ? item.regex : new RegExp(item.pattern, item.flags ?? 'i');
-      const line = firstMatchLine(text, re);
-      if (line !== null) {
-        findings.push({ rule: item.name ?? 'custom-denied', line, detail: `matched custom deny rule ${item.name ?? item.pattern}` });
+      for (const hit of allMatchLines(text, re)) {
+        findings.push({
+          rule: item.name ?? 'custom-denied',
+          line: hit.line,
+          detail: `matched custom deny rule ${item.name ?? item.pattern}`,
+        });
       }
     }
   }

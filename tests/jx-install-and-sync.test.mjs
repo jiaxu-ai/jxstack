@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { applyOverrides, defaultConfig, loadConfig, saveConfig } from '../scripts/jx-config.mjs';
-import { inspectStatus, installLocal, uninstallLocal } from '../scripts/jx-install.mjs';
+import {
+  computeChecksIntegrity,
+  inspectStatus,
+  installLocal,
+  uninstallLocal,
+  verifySnapshotIntegrity,
+} from '../scripts/jx-install.mjs';
 import { syncChecks, verifyVendoredChecks } from '../scripts/jx-sync-checks.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -178,5 +185,103 @@ test('jx-sync-checks vendors checks with SHA-256 manifest and catches tampering 
     assert.ok(tampered.errors.some((e) => e.includes('sha256 mismatch')));
   } finally {
     rmSync(dest, { recursive: true, force: true });
+  }
+});
+
+test('P1 regression: copy install writes verifiable 40-char commit + checks SHA-256 manifest and catches drift/tampering', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'jx-snap-home-'));
+  const fakeRepo = mkdtempSync(join(tmpdir(), 'jx-snap-repo-'));
+  try {
+    cpSync(REPO_ROOT, fakeRepo, {
+      recursive: true,
+      filter: (src) => !src.includes(`${join(REPO_ROOT, '.git')}`),
+    });
+    execFileSync('git', ['-C', fakeRepo, 'init', '-q', '-b', 'main']);
+    execFileSync('git', ['-C', fakeRepo, 'config', 'user.name', 'test']);
+    execFileSync('git', ['-C', fakeRepo, 'config', 'user.email', 'test@example.invalid']);
+    execFileSync('git', ['-C', fakeRepo, 'add', '.']);
+    execFileSync('git', ['-C', fakeRepo, 'commit', '-q', '-m', 'init']);
+    const headSha = execFileSync('git', ['-C', fakeRepo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    assert.match(headSha, /^[0-9a-f]{40}$/);
+
+    const expectedIntegrity = computeChecksIntegrity(fakeRepo);
+    const installed = installLocal({
+      sourceRoot: fakeRepo,
+      homeDir: fakeHome,
+      installMode: 'copy',
+      targets: ['agents'],
+    });
+    assert.equal(installed.ok, true);
+    const storeDir = installed.targetRoot;
+
+    // 1. Exact commit & digest match succeeds (both API and CLI --verify-snapshot)
+    const valid = verifySnapshotIntegrity(storeDir, {
+      expectedCommit: headSha,
+      expectedChecksDigest: expectedIntegrity.checks_digest,
+    });
+    assert.equal(valid.ok, true, valid.errors.join('; '));
+    assert.equal(valid.commit, headSha);
+    assert.equal(valid.dirty, false);
+    const cliOk = execFileSync(
+      process.execPath,
+      [
+        join(REPO_ROOT, 'scripts', 'jx-install.mjs'),
+        '--verify-snapshot',
+        storeDir,
+        '--expect-commit',
+        headSha,
+        '--expect-digest',
+        expectedIntegrity.checks_digest,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.match(cliOk, /\[OK\] jxstack snapshot verified/);
+
+    // 2. Stale / mismatched commit fails
+    const staleCommit = verifySnapshotIntegrity(storeDir, {
+      expectedCommit: '0'.repeat(40),
+      expectedChecksDigest: expectedIntegrity.checks_digest,
+    });
+    assert.equal(staleCommit.ok, false);
+    assert.ok(staleCommit.errors.some((e) => e.includes('commit mismatch')));
+
+    // 3. Tampering with a check file fails both per-file sha256 and checks_digest
+    const hygieneFile = join(storeDir, 'checks', 'jx-hygiene.mjs');
+    writeFileSync(hygieneFile, `${readFileSync(hygieneFile, 'utf8')}\n// tampered\n`);
+    const tampered = verifySnapshotIntegrity(storeDir, {
+      expectedCommit: headSha,
+      expectedChecksDigest: expectedIntegrity.checks_digest,
+    });
+    assert.equal(tampered.ok, false);
+    assert.ok(tampered.errors.some((e) => e.includes('sha256 mismatch')));
+    assert.ok(tampered.errors.some((e) => e.includes('checks_digest mismatch')));
+
+    // 4. Missing metadata fails
+    rmSync(join(storeDir, '.jxstack-install.json'));
+    const missingMeta = verifySnapshotIntegrity(storeDir, { expectedCommit: headSha });
+    assert.equal(missingMeta.ok, false);
+    assert.ok(missingMeta.errors.some((e) => e.includes('.jxstack-install.json')));
+
+    // 5. Dirty source checkout sets dirty=true and fails pinned commit verification
+    writeFileSync(join(fakeRepo, 'README.md'), `${readFileSync(join(fakeRepo, 'README.md'), 'utf8')}\n`);
+    const dirtyStore = mkdtempSync(join(tmpdir(), 'jx-snap-dirty-'));
+    try {
+      const dirtyInstall = installLocal({
+        sourceRoot: fakeRepo,
+        homeDir: fakeHome,
+        storeDir: dirtyStore,
+        installMode: 'copy',
+        targets: ['agents'],
+      });
+      assert.equal(dirtyInstall.ok, true);
+      const dirtyVerify = verifySnapshotIntegrity(dirtyStore, { expectedCommit: headSha });
+      assert.equal(dirtyVerify.ok, false);
+      assert.ok(dirtyVerify.errors.some((e) => e.includes('dirty')));
+    } finally {
+      rmSync(dirtyStore, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(fakeRepo, { recursive: true, force: true });
   }
 });

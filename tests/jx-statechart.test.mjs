@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   compileLeanFacts,
   compileTla,
   extractLeanFactsFromSource,
+  parseLeanAxiomProbeOutput,
   SoundnessError,
 } from '../skills/jx-statechart/scripts/jx-statechart.mjs';
 
@@ -273,6 +274,175 @@ test('jx-statechart CLI end-to-end: verified TLC exits 0, parse-error TLC exits 
     const bogusFacts = JSON.parse(readFileSync(join(outBogus, 'facts.json'), 'utf8'));
     assert.notEqual(bogusFacts.verdict, 'PASS');
     assert.notEqual(bogusFacts.proof_receipt_gate.formal_check.status, 'PASS');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1 regression: TLC standard counterexample banner preserves trace, edges, and shortest bug path', () => {
+  const tlcWithBanner = `TLC2 Version 2.18
+Error: Invariant NoOverAllocation is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\\ phase = "Draft"
+/\\ qty = 10
+State 2: <ReleaseBatch line 12, col 1 to line 14, col 20 of module Batch>
+/\\ phase = "Released"
+/\\ qty = 10
+State 3: <DoubleConsume line 18, col 1 to line 20, col 20 of module Batch>
+/\\ phase = "OverAllocated"
+/\\ qty = -2
+3 distinct states found.
+Finished in 00s
+`;
+
+  for (const input of [
+    { tlcText: tlcWithBanner },
+    { dotText: SAMPLE_DOT, tlcText: tlcWithBanner },
+  ]) {
+    const res = compileTla({
+      ...input,
+      view: { state: (v) => v.phase, step: (a) => a },
+    });
+    assert.equal(res.exit, 1);
+    assert.equal(res.verdict, 'FAIL');
+    assert.deepEqual(res.facts.checker_errors, []);
+    assert.deepEqual(res.facts.broken_rules, ['NoOverAllocation']);
+    assert.equal(res.facts.bug_paths.length, 1);
+    assert.deepEqual(res.facts.bug_paths[0].steps, ['ReleaseBatch', 'DoubleConsume']);
+    assert.deepEqual(res.facts.bug_paths[0].states, ['Draft', 'Released', 'OverAllocated']);
+    assert.match(res.chartMmd, /ReleaseBatch/);
+    assert.match(res.chartMmd, /DoubleConsume/);
+  }
+});
+
+test('P0 regression: Lean axiom parser binds strictly to exact target name, isolates probe markers, and rejects missing/ambiguous output', () => {
+  // Multi-output without probe markers: must pick `ok`, not earlier `other`
+  const multi = parseLeanAxiomProbeOutput(
+    `other depends on axioms: [propext]\nok depends on axioms: [Imported.secret]\n`,
+    'ok',
+  );
+  assert.equal(multi.ok, true);
+  assert.deepEqual(multi.axioms, ['Imported.secret']);
+
+  // Probe isolation ignores user-file `#print axioms ok` before probe markers
+  const isolated = parseLeanAxiomProbeOutput(
+    [
+      `'ok' depends on axioms: [propext]`,
+      '__BEGIN__',
+      `'ok' depends on axioms: [Imported.secret]`,
+      '__END__',
+    ].join('\n'),
+    'ok',
+    { probeBegin: '__BEGIN__', probeEnd: '__END__' },
+  );
+  assert.equal(isolated.ok, true);
+  assert.equal(isolated.isolated, true);
+  assert.deepEqual(isolated.axioms, ['Imported.secret']);
+
+  // Missing target output -> fail closed
+  const missing = parseLeanAxiomProbeOutput(`'other' depends on axioms: [propext]\n`, 'ok');
+  assert.equal(missing.ok, false);
+  assert.ok(missing.errors[0].includes('exact target "ok"'));
+
+  // Qualified name mismatch -> fail closed
+  const mismatched = parseLeanAxiomProbeOutput(`'Other.ok' depends on axioms: [propext]\n`, 'ok');
+  assert.equal(mismatched.ok, false);
+
+  // Ambiguous duplicate unisolated entries -> fail closed
+  const ambiguous = parseLeanAxiomProbeOutput(
+    `'ok' depends on axioms: [propext]\n'ok' depends on axioms: [Imported.secret]\n`,
+    'ok',
+  );
+  assert.equal(ambiguous.ok, false);
+  assert.ok(ambiguous.errors[0].includes('Ambiguous'));
+
+  // Namespace-qualified declaration resolution
+  const nsFacts = extractLeanFactsFromSource(
+    `namespace ERP\ntheorem ok : True := trivial\nend ERP\n`,
+    'ok',
+    'Erp.lean',
+  );
+  assert.equal(nsFacts.target, 'ERP.ok');
+});
+
+test('P0 regression: Lean silent exit 1, signal termination, and multi-#print-axioms target spoofing never emit PASS', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'jx-sc-lean-mock-'));
+  try {
+    const bogusLean = join(dir, 'Bogus.lean');
+    const okLean = join(dir, 'Ok.lean');
+    writeFileSync(bogusLean, 'theorem bogus : False := by exact True.intro\n');
+    writeFileSync(okLean, 'theorem ok : True := trivial\n');
+
+    const runWithMockLean = (name, scriptBody, leanFile, theorem) => {
+      const binDir = join(dir, `bin-${name}`);
+      const outDir = join(dir, `out-${name}`);
+      mkdirSync(binDir, { recursive: true });
+      const leanBin = join(binDir, 'lean');
+      writeFileSync(leanBin, `#!/bin/sh\n${scriptBody}\n`);
+      chmodSync(leanBin, 0o755);
+      const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` };
+      const res = spawnSync(process.execPath, [CLI, leanFile, theorem, '--out', outDir], {
+        encoding: 'utf8',
+        env,
+      });
+      const facts = JSON.parse(readFileSync(join(outDir, 'facts.json'), 'utf8'));
+      const report = readFileSync(join(outDir, 'report.md'), 'utf8');
+      return { res, facts, report };
+    };
+
+    // 1. Silent non-zero exit (exit 1, no stdout/stderr) -> must FAIL non-zero, never PASS
+    const silent = runWithMockLean('silent', 'exit 1', bogusLean, 'bogus');
+    assert.notEqual(silent.res.status, 0);
+    assert.equal(silent.facts.verdict, 'FAIL');
+    assert.equal(silent.facts.elaborated, false);
+    assert.equal(silent.facts.proof_receipt_gate.formal_check.status, 'FAIL');
+    assert.ok(silent.facts.errors.some((e) => /exited with non-zero status 1/i.test(e)));
+    assert.match(silent.report, /non-zero status 1/i);
+
+    // 2. Signal termination (SIGKILL) -> must FAIL non-zero and preserve signal reason
+    const killed = runWithMockLean('signal', 'kill -9 $$', bogusLean, 'bogus');
+    assert.notEqual(killed.res.status, 0);
+    assert.equal(killed.facts.verdict, 'FAIL');
+    assert.equal(killed.facts.elaborated, false);
+    assert.equal(killed.facts.proof_receipt_gate.formal_check.status, 'FAIL');
+    assert.ok(killed.facts.errors.some((e) => /signal SIGKILL/i.test(e)));
+
+    // 3. Multi #print axioms output: `other` clean before `ok` with disallowed Imported.secret -> must FAIL
+    const multiBad = runWithMockLean(
+      'multi-bad',
+      `printf "other depends on axioms: [propext]\\nok depends on axioms: [Imported.secret]\\n"`,
+      okLean,
+      'ok',
+    );
+    assert.equal(multiBad.res.status, 1);
+    assert.equal(multiBad.facts.verdict, 'FAIL');
+    assert.equal(multiBad.facts.proof_receipt_gate.formal_check.status, 'FAIL');
+    assert.ok(multiBad.facts.disallowed_axioms.includes('Imported.secret'));
+
+    // 4. Missing target output (only `other` reported) -> must FAIL (not certified)
+    const missingTarget = runWithMockLean(
+      'missing-target',
+      `printf "other depends on axioms: [propext]\\n"`,
+      okLean,
+      'ok',
+    );
+    assert.notEqual(missingTarget.res.status, 0);
+    assert.equal(missingTarget.facts.verdict, 'FAIL');
+    assert.equal(missingTarget.facts.elaborated, false);
+
+    // 5. Valid exact target output (exit 0 + clean axioms) -> PASS (exit 0)
+    const cleanPass = runWithMockLean(
+      'clean-pass',
+      `printf "'other' depends on axioms: [Imported.secret]\\n'ok' depends on axioms: [propext]\\n"`,
+      okLean,
+      'ok',
+    );
+    assert.equal(cleanPass.res.status, 0, cleanPass.res.stderr);
+    assert.equal(cleanPass.facts.verdict, 'PASS');
+    assert.equal(cleanPass.facts.elaborated, true);
+    assert.equal(cleanPass.facts.proof_receipt_gate.formal_check.status, 'PASS');
+    assert.deepEqual(cleanPass.facts.axioms, ['propext']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

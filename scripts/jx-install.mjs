@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -137,31 +138,161 @@ export function isGitWorktree(sourceRoot) {
   }
 }
 
+function sha256Buffer(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+export function computeChecksIntegrity(rootDir) {
+  const checksDir = join(resolve(rootDir), 'checks');
+  if (!existsSync(checksDir) || !statSync(checksDir).isDirectory()) {
+    throw new Error(`checks/ directory not found under ${rootDir}`);
+  }
+  const files = [];
+  const walk = (absDir, relPrefix) => {
+    const entries = readdirSync(absDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of entries) {
+      const abs = join(absDir, name);
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      const st = lstatSync(abs);
+      if (st.isDirectory()) {
+        walk(abs, rel);
+      } else if (st.isFile()) {
+        files.push({ rel, abs });
+      } else {
+        throw new Error(`unexpected non-regular entry in checks/: ${rel}`);
+      }
+    }
+  };
+  walk(checksDir, '');
+  if (files.length === 0) {
+    throw new Error(`checks/ directory under ${rootDir} contains no files`);
+  }
+  files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const checks_sha256 = {};
+  const lines = [];
+  for (const { rel, abs } of files) {
+    const digest = sha256Buffer(readFileSync(abs));
+    checks_sha256[rel] = digest;
+    lines.push(`${digest}  checks/${rel}\n`);
+  }
+  const checks_digest = sha256Buffer(Buffer.from(lines.join(''), 'utf8'));
+  return { checks_digest, checks_sha256 };
+}
+
 function readSourceMeta(sourceRoot) {
   const pkgPath = join(sourceRoot, 'package.json');
   const version = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, 'utf8')).version : 'unknown';
   let commit = 'unknown';
+  let dirty = null;
   try {
-    commit = execFileSync('git', ['-C', sourceRoot, 'rev-parse', '--short=12', 'HEAD'], {
+    commit = execFileSync('git', ['-C', sourceRoot, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
+    const porcelain = execFileSync('git', ['-C', sourceRoot, 'status', '--porcelain'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    dirty = porcelain.length > 0;
   } catch {
     // non-git source
   }
-  return { version, commit };
+  return { version, commit, dirty };
 }
 
-function hasValidInstallMarker(dir) {
+function readInstallMarker(dir) {
   const markerPath = join(dir, INSTALL_MARKER);
   try {
     const st = lstatSync(markerPath);
-    if (!st.isFile()) return false;
+    if (!st.isFile()) return null;
     const data = JSON.parse(readFileSync(markerPath, 'utf8'));
-    return data?.schema === 'jx.local_install.v1';
+    if (data?.schema !== 'jx.local_install.v1') return null;
+    return data;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function hasValidInstallMarker(dir) {
+  return readInstallMarker(dir) !== null;
+}
+
+export function verifySnapshotIntegrity(dir, { expectedCommit = null, expectedChecksDigest = null } = {}) {
+  const targetDir = resolve(dir);
+  const errors = [];
+  const marker = readInstallMarker(targetDir);
+  if (!marker) {
+    return {
+      ok: false,
+      commit: null,
+      dirty: null,
+      checksDigest: null,
+      manifestDigest: null,
+      errors: [`missing or invalid ${INSTALL_MARKER} in ${targetDir}`],
+    };
+  }
+
+  let actual;
+  try {
+    actual = computeChecksIntegrity(targetDir);
+  } catch (err) {
+    return {
+      ok: false,
+      commit: marker.commit ?? null,
+      dirty: marker.dirty ?? null,
+      checksDigest: null,
+      manifestDigest: marker.checks_digest ?? null,
+      errors: [err.message],
+    };
+  }
+
+  if (typeof marker.commit !== 'string' || !/^[0-9a-f]{40}$/.test(marker.commit)) {
+    errors.push(`manifest commit "${marker.commit ?? 'missing'}" is not a 40-char lowercase SHA`);
+  }
+  if (typeof marker.checks_digest !== 'string' || !/^[0-9a-f]{64}$/.test(marker.checks_digest)) {
+    errors.push(`manifest checks_digest is missing or malformed`);
+  }
+  if (!marker.checks_sha256 || typeof marker.checks_sha256 !== 'object' || Array.isArray(marker.checks_sha256)) {
+    errors.push(`manifest checks_sha256 map is missing or malformed`);
+  } else {
+    const manifestKeys = Object.keys(marker.checks_sha256).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const actualKeys = Object.keys(actual.checks_sha256);
+    for (const k of manifestKeys) {
+      if (!(k in actual.checks_sha256)) {
+        errors.push(`missing check file on disk: checks/${k}`);
+      } else if (actual.checks_sha256[k] !== marker.checks_sha256[k]) {
+        errors.push(`sha256 mismatch for checks/${k}`);
+      }
+    }
+    for (const k of actualKeys) {
+      if (!(k in marker.checks_sha256)) {
+        errors.push(`unexpected untracked check file on disk: checks/${k}`);
+      }
+    }
+  }
+  if (marker.checks_digest && marker.checks_digest !== actual.checks_digest) {
+    errors.push(`checks_digest mismatch (manifest=${marker.checks_digest}, actual=${actual.checks_digest})`);
+  }
+  if (expectedCommit) {
+    if (marker.commit !== expectedCommit) {
+      errors.push(`commit mismatch (expected=${expectedCommit}, actual=${marker.commit ?? 'unknown'})`);
+    }
+    if (marker.dirty === true) {
+      errors.push(`snapshot was installed from a dirty working tree (dirty=true)`);
+    }
+  }
+  if (expectedChecksDigest && actual.checks_digest !== expectedChecksDigest) {
+    errors.push(`checks_digest mismatch against expected pin (expected=${expectedChecksDigest}, actual=${actual.checks_digest})`);
+  }
+
+  return {
+    ok: errors.length === 0,
+    commit: marker.commit ?? null,
+    dirty: marker.dirty ?? null,
+    checksDigest: actual.checks_digest,
+    manifestDigest: marker.checks_digest ?? null,
+    errors,
+  };
 }
 
 export function syncManagedStore(sourceRoot, storeDir, { dryRun = false } = {}) {
@@ -214,6 +345,7 @@ export function syncManagedStore(sourceRoot, storeDir, { dryRun = false } = {}) 
       cpSync(src, join(staging, rel), { recursive: true });
     }
     const meta = readSourceMeta(canonicalSource);
+    const integrity = computeChecksIntegrity(staging);
     writeFileSync(
       join(staging, INSTALL_MARKER),
       `${JSON.stringify(
@@ -222,6 +354,9 @@ export function syncManagedStore(sourceRoot, storeDir, { dryRun = false } = {}) 
           mode: 'copy',
           version: meta.version,
           commit: meta.commit,
+          dirty: meta.dirty,
+          checks_digest: integrity.checks_digest,
+          checks_sha256: integrity.checks_sha256,
           installed_at: new Date().toISOString(),
         },
         null,
@@ -489,8 +624,9 @@ export function inspectStatus(options = {}) {
     else if (info.exists) state = 'conflict';
     return { ...op, state, currentTarget: info.target };
   });
+  const snapshot = detectedMode === 'copy' && existsSync(join(storeDir, INSTALL_MARKER)) ? verifySnapshotIntegrity(storeDir) : null;
   const ok = rows.every((r) => r.state === 'linked');
-  return { ok, installMode: detectedMode, targetRoot, resolvedTargets, rows };
+  return { ok, installMode: detectedMode, targetRoot, resolvedTargets, snapshot, rows };
 }
 
 function parseArgs(argv) {
@@ -501,6 +637,9 @@ function parseArgs(argv) {
     profile: null,
     installMode: null,
     storeDir: null,
+    verifyDir: null,
+    expectCommit: null,
+    expectDigest: null,
     action: 'install',
     dryRun: false,
     json: false,
@@ -515,15 +654,22 @@ function parseArgs(argv) {
     else if (a === '--mode') opts.installMode = argv[++i];
     else if (a === '--status') opts.action = 'status';
     else if (a === '--uninstall') opts.action = 'uninstall';
+    else if (a === '--print-checks-digest') opts.action = 'print-checks-digest';
+    else if (a === '--verify-snapshot') {
+      opts.action = 'verify-snapshot';
+      if (argv[i + 1] && !argv[i + 1].startsWith('--')) opts.verifyDir = resolve(argv[++i]);
+    } else if (a === '--expect-commit') opts.expectCommit = argv[++i];
+    else if (a === '--expect-digest') opts.expectDigest = argv[++i];
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--json') opts.json = true;
     else if (a === '--help' || a === '-h') {
       console.log(
         [
-          'Usage: jx-install.mjs [--status|--uninstall] [--mode copy|link] [--target auto|all|agents,pi,claude,codex,cursor,antigravity] [--profile slim|workflows] [--store DIR] [--source DIR] [--home DIR] [--dry-run] [--json]',
+          'Usage: jx-install.mjs [--status|--uninstall|--verify-snapshot [DIR]|--print-checks-digest] [--mode copy|link] [--target auto|all|agents,pi,claude,codex,cursor,antigravity] [--profile slim|workflows] [--store DIR] [--source DIR] [--home DIR] [--expect-commit SHA] [--expect-digest SHA256] [--dry-run] [--json]',
           '  --mode copy (default): materialize a stable managed snapshot in ~/.local/share/jxstack (survives worktree/branch deletion).',
           '  --mode link: symlink harnesses directly to --source for live jxstack development.',
           '  --target auto (default): install into ~/.agents plus only the harnesses detected on this machine.',
+          '  --verify-snapshot [DIR]: verify .jxstack-install.json commit and checks/ SHA-256 integrity (optionally against --expect-commit / --expect-digest).',
         ].join('\n'),
       );
       process.exit(0);
@@ -542,6 +688,32 @@ function parseArgs(argv) {
 
 if (import.meta.main) {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.action === 'print-checks-digest') {
+    const integrity = computeChecksIntegrity(opts.sourceRoot);
+    if (opts.json) console.log(JSON.stringify(integrity, null, 2));
+    else console.log(integrity.checks_digest);
+    process.exit(0);
+  }
+
+  if (opts.action === 'verify-snapshot') {
+    const targetDir = opts.verifyDir ?? opts.storeDir ?? defaultStoreDir(opts.homeDir);
+    const res = verifySnapshotIntegrity(targetDir, {
+      expectedCommit: opts.expectCommit,
+      expectedChecksDigest: opts.expectDigest,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.ok) {
+      console.log(
+        `[OK] jxstack snapshot verified (dir=${targetDir}, commit=${res.commit}, dirty=${res.dirty}, checks=${res.checksDigest.slice(0, 12)})`,
+      );
+    } else {
+      console.error(`[FAIL] jxstack snapshot verification failed (${targetDir}):`);
+      for (const e of res.errors) console.error(`  - ${e}`);
+    }
+    process.exit(res.ok ? 0 : 1);
+  }
+
   if (opts.action === 'status') {
     const st = inspectStatus(opts);
     if (opts.json) {
@@ -549,8 +721,11 @@ if (import.meta.main) {
     } else {
       const counts = {};
       for (const r of st.rows) counts[r.state] = (counts[r.state] ?? 0) + 1;
+      const snapInfo = st.snapshot
+        ? `, commit=${(st.snapshot.commit ?? 'unknown').slice(0, 12)}${st.snapshot.dirty ? '-dirty' : ''}, checks=${(st.snapshot.checksDigest ?? 'unknown').slice(0, 12)}`
+        : '';
       console.log(
-        `[${st.ok ? 'OK' : 'WARN'}] jxstack status (mode=${st.installMode}, root=${st.targetRoot}): ${JSON.stringify(counts)}`,
+        `[${st.ok ? 'OK' : 'WARN'}] jxstack status (mode=${st.installMode}, root=${st.targetRoot}${snapInfo}): ${JSON.stringify(counts)}`,
       );
       for (const h of ['root', ...st.resolvedTargets]) {
         const subset = st.rows.filter((r) => r.harness === h);

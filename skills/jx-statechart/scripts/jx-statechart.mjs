@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
@@ -272,10 +273,20 @@ export function parseTlcOutput(tlcText) {
       currentRule = { name: 'TemporalProperty', kind: 'property' };
       continue;
     }
-    const prop = /^Error:\s*Property\s+([A-Za-z0-9_]+)\s+is violated/i.exec(trimmed);
+    const prop = /^Error:\s*(?:Action\s+)?Property\s+([A-Za-z0-9_]+)\s+is violated/i.exec(trimmed);
     if (prop) {
       flushViolation();
       currentRule = { name: prop[1], kind: 'property' };
+      continue;
+    }
+
+    // Standard TLC counterexample trace headers (TLCTrace.java) belong to the active violation,
+    // not to checker/parser failures — keep currentRule alive so following State lines attach.
+    if (
+      currentRule &&
+      (/^Error:\s*The behavior up to this point is:/i.test(trimmed) ||
+        /^Error:\s*The following behavior constitutes a counter-example:/i.test(trimmed))
+    ) {
       continue;
     }
 
@@ -301,6 +312,11 @@ export function parseTlcOutput(tlcText) {
           ? ''
           : rawAction.split(/\s+/)[0].replace(/[^A-Za-z0-9_.-]/g, '');
         inState = { index: Number(stHeader[1]), action: actionName };
+        continue;
+      }
+      if (/^State\s+\d+:\s*Stuttering\b/i.test(trimmed)) {
+        flushState();
+        if (currentTrace.length > 0) loopIndex = currentTrace.length - 1;
         continue;
       }
       const back = /^Back to state\s+(\d+)(?::\s*<([^>]+)>)?/i.exec(trimmed);
@@ -803,10 +819,63 @@ export function extractLeanFactsFromSource(leanText, targetName, fileName = 'Pro
   const rawLines = leanText.split(/\r?\n/);
 
   const declRe = /^\s*(?:(unsafe|partial|private|protected)\s+)*(theorem|lemma|axiom|def|opaque)\s+([A-Za-z_][A-Za-z0-9_.']*)/;
+  const nsRe = /^namespace\s+([A-Za-z_][A-Za-z0-9_.']*)\s*$/;
+  const secRe = /^section(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$/;
+  const endRe = /^end(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$/;
+  const scopeStack = [];
   const decls = [];
   let current = null;
 
+  const activeNamespacePrefix = () =>
+    scopeStack
+      .filter((s) => s.kind === 'namespace')
+      .flatMap((s) => s.parts)
+      .join('.');
+
   for (let i = 0; i < lines.length; i += 1) {
+    const nsM = nsRe.exec(lines[i]);
+    if (nsM) {
+      if (current) {
+        current.endLine = i;
+        decls.push(current);
+        current = null;
+      }
+      scopeStack.push({ kind: 'namespace', parts: nsM[1].split('.') });
+      continue;
+    }
+    const secM = secRe.exec(lines[i]);
+    if (secM) {
+      if (current) {
+        current.endLine = i;
+        decls.push(current);
+        current = null;
+      }
+      scopeStack.push({ kind: 'section', parts: secM[1] ? secM[1].split('.') : [] });
+      continue;
+    }
+    const endM = endRe.exec(lines[i]);
+    if (endM) {
+      if (current) {
+        current.endLine = i;
+        decls.push(current);
+        current = null;
+      }
+      if (!endM[1]) {
+        scopeStack.pop();
+      } else {
+        const targetEnd = endM[1];
+        for (let s = scopeStack.length - 1; s >= 0; s -= 1) {
+          const full = scopeStack[s].parts.join('.');
+          const tail = scopeStack[s].parts[scopeStack[s].parts.length - 1];
+          if (full === targetEnd || tail === targetEnd) {
+            scopeStack.splice(s, 1);
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
     const m = declRe.exec(lines[i]);
     if (m) {
       if (current) {
@@ -829,10 +898,12 @@ export function extractLeanFactsFromSource(leanText, targetName, fileName = 'Pro
           }
         }
       }
+      const prefix = activeNamespacePrefix();
+      const qualifiedName = prefix ? `${prefix}.${m[3]}` : m[3];
       current = {
         modifier: m[1] ?? null,
         kind: m[2],
-        name: m[3],
+        name: qualifiedName,
         doc,
         startLine: i + 1,
         endLine: lines.length,
@@ -951,39 +1022,107 @@ export function extractLeanFactsFromSource(leanText, targetName, fileName = 'Pro
   };
 }
 
+export function parseLeanAxiomProbeOutput(output, targetName, { probeBegin = null, probeEnd = null } = {}) {
+  let searchRegion = output;
+  let isolated = false;
+
+  if (probeBegin && probeEnd) {
+    const beginIdx = output.lastIndexOf(probeBegin);
+    if (beginIdx !== -1) {
+      const afterBegin = beginIdx + probeBegin.length;
+      const endIdx = output.indexOf(probeEnd, afterBegin);
+      if (endIdx === -1) {
+        return {
+          ok: false,
+          isolated: false,
+          axioms: [],
+          errors: [`Lean axiom probe for "${targetName}" was truncated before end marker`],
+        };
+      }
+      searchRegion = output.slice(afterBegin, endIdx);
+      isolated = true;
+    }
+  }
+
+  const entries = [];
+  for (const rawLine of searchRegion.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const body = trimmed.replace(/^(?:info:\s*)?(?:(?:[A-Za-z]:)?[^:\s][^:]*:\d+:\d+:\s*)?(?:info:\s*)?/, '');
+    const depMatch = /^(?:'([^']+)'|([A-Za-z_][A-Za-z0-9_.']*))\s+depends on axioms:\s*\[([^\]]*)\]\s*$/.exec(body);
+    if (depMatch) {
+      const name = depMatch[1] ?? depMatch[2];
+      const axioms = depMatch[3]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      entries.push({ name, axioms });
+      continue;
+    }
+    const noneMatch = /^(?:'([^']+)'|([A-Za-z_][A-Za-z0-9_.']*))\s+does not depend on any axioms\.?\s*$/.exec(body);
+    if (noneMatch) {
+      const name = noneMatch[1] ?? noneMatch[2];
+      entries.push({ name, axioms: [] });
+    }
+  }
+
+  const targetMatches = entries.filter((e) => e.name === targetName);
+  if (targetMatches.length === 0) {
+    const seen = [...new Set(entries.map((e) => e.name))];
+    const seenSuffix = seen.length > 0 ? ` (observed: ${seen.join(', ')})` : '';
+    return {
+      ok: false,
+      isolated,
+      axioms: [],
+      errors: [`Lean elaboration produced no #print axioms result bound to exact target "${targetName}"${seenSuffix}`],
+    };
+  }
+  if (targetMatches.length > 1) {
+    return {
+      ok: false,
+      isolated,
+      axioms: [],
+      errors: [`Ambiguous Lean output: found ${targetMatches.length} #print axioms entries for target "${targetName}"`],
+    };
+  }
+  return { ok: true, isolated, axioms: targetMatches[0].axioms, errors: [] };
+}
+
 export function elaborateLeanFile(leanPath, targetName) {
   const scratch = mkdtempSync(join(tmpdir(), 'jx-lean-elab-'));
   try {
     const srcText = readFileSync(leanPath, 'utf8');
     const probePath = join(scratch, basename(leanPath));
-    writeFileSync(probePath, `${srcText}\n\n#print axioms ${targetName}\n`);
+    const nonce = randomBytes(8).toString('hex');
+    const probeBegin = `__JX_AXIOM_PROBE_BEGIN_${nonce}__`;
+    const probeEnd = `__JX_AXIOM_PROBE_END_${nonce}__`;
+    writeFileSync(
+      probePath,
+      `${srcText}\n\n#eval _root_.IO.println "${probeBegin}"\n#print axioms ${targetName}\n#eval _root_.IO.println "${probeEnd}"\n`,
+    );
     const res = spawnSync('lean', [probePath], { encoding: 'utf8' });
     if (res.error) {
       return { available: false, reason: `lean binary unavailable (${res.error.message})` };
     }
     const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
-    const errors = [];
-    if (res.status !== 0) {
+    if (res.signal || res.status !== 0) {
+      const errors = [];
       for (const line of combined.split(/\r?\n/)) {
-        if (/\berror:/i.test(line) || line.trim().length > 0) errors.push(line.trim());
+        const t = line.trim();
+        if (t.length > 0) errors.push(t);
+      }
+      if (res.signal) {
+        errors.unshift(`Lean process terminated by signal ${res.signal}`);
+      } else if (errors.length === 0) {
+        errors.push(`Lean elaboration exited with non-zero status ${res.status} without diagnostic output`);
       }
       return { available: true, ok: false, axioms: [], errors: errors.slice(0, 20) };
     }
-    const kernelAxioms = [];
-    const dependsMatch = /depends on axioms:\s*\[([^\]]*)\]/.exec(combined);
-    if (dependsMatch) {
-      for (const a of dependsMatch[1].split(',').map((s) => s.trim()).filter(Boolean)) {
-        kernelAxioms.push(a);
-      }
-    } else if (!/does not depend on any axioms/.test(combined)) {
-      return {
-        available: true,
-        ok: false,
-        axioms: [],
-        errors: [`Lean elaboration succeeded but #print axioms ${targetName} output was missing`],
-      };
+    const parsed = parseLeanAxiomProbeOutput(combined, targetName, { probeBegin, probeEnd });
+    if (!parsed.ok) {
+      return { available: true, ok: false, axioms: [], errors: parsed.errors };
     }
-    return { available: true, ok: true, axioms: kernelAxioms, errors: [] };
+    return { available: true, ok: true, axioms: parsed.axioms, errors: [] };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -1255,6 +1394,7 @@ export function compileLeanFacts(facts, { view = null, tactics = false, nodeBudg
         elaborated,
         axioms: allAxioms,
         disallowed_axioms: disallowedAxioms,
+        errors,
       },
     },
   };
@@ -1376,11 +1516,15 @@ if (import.meta.main) {
         if (!opts.staticOnly) {
           const elab = elaborateLeanFile(leanPath, facts.target);
           if (elab.available) {
-            facts.elaborated = true;
             if (elab.ok) {
+              facts.elaborated = true;
               facts.axioms = [...new Set([...facts.axioms, ...elab.axioms])].sort();
             } else {
-              facts.errors = elab.errors;
+              facts.elaborated = false;
+              facts.errors =
+                elab.errors.length > 0
+                  ? elab.errors
+                  : ['Lean elaboration failed without diagnostic output'];
             }
           } else {
             facts.elaborated = false;
